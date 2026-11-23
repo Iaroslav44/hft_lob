@@ -4,6 +4,12 @@
 
 A C++20 ITCH Add Order → SPSC → single-instrument order-book pipeline. Build, test and run inside Linux under WSL. Source targets are x86-64 and ARM64; this is not a complete exchange gateway or matching engine.
 
+The capture path uses `hft_replay` and `FeedBook` for an ITCH order lifecycle,
+best quotes, packet recovery and FIFO checkpoints. The optional FPGA capture
+comparison uses the same length-prefixed datagrams and the same book interface
+for the Add Order subset. See [replay](docs/REPLAY.md) and
+[completion records](docs/FPGA_COMPLETION.md).
+
 The optional FPGA integration layer is documented in [FPGA_INTEGRATION.md](FPGA_INTEGRATION.md).
 Its reusable top consumes validated UDP payloads from an enclosing NIC, performs
 bounded MoldUDP64 packet validation and session/sequence admission, and emits
@@ -34,7 +40,7 @@ Write all source comments and diagnostics in clear English. Prefer concise expla
 - `src/nexus/core/spsc_queue.h`: unsigned monotonic counters with defined wraparound, masked slot addressing, cached remote indices, in-place production and explicit batch publication. `consume_all` always acquires a fresh tail snapshot, including after `pop`.
 - `src/nexus/core/disruptor.h`: exactly one producer and consumer, one outstanding producer claim; use `is_published(next_unconsumed)` rather than signed sequence comparisons. `next()` waits while full. Modular arithmetic preserves the signed public API through rollover.
 - `src/nexus/md/itch_parser.h`: a 36-byte wire layout with offset checks, a 32-byte `MdAddOrder`, checked `parse_itch_add_order(p, bytes, out)` and trusted `decode_add_order(p, out)`. The decoder reads eight bytes at timestamp offset 5 and shifts away the final two bytes; the generic 48-bit helper retains its six-byte extent.
-- `src/nexus/md/order_book.h`: one allocation for the pool and 200000 `PriceLevel {head, tail}` records, a bounded price window, separate bid/ask FIFOs, a free list, and O(1) removal and execution by slot.
+- `src/nexus/md/order_book.h`: one allocation for the pool, 200000 price levels and two occupancy indexes. Each level tracks its FIFO endpoints and total resting quantity. A three-level bitmap finds the best occupied price on each side.
 - `src/nexus/hw/cxl_shared_memory.h`: live, aligned `uint64_t` objects in caller-owned coherent write-back memory, accessed through lock-free `atomic_ref`. Check `valid()` and boolean write results. Unsupported CPUs produce an inactive bridge. CLWB/SFENCE supplies no device acknowledgement; ownership and notification remain external.
 - `main.cpp`: a prefaulted materialised wire tape, CPU validation, thread-start failure handling, an explicit start gate, warm-up and 21 measurements. The workload covers 256 prices and both sides. Full book validation runs outside the timed interval. The optional third argument selects the publication batch size; default 1 preserves immediate publication. HFT_QUEUE_CAPACITY defaults to 65536 slots.
 - `tests/test_main.cpp`: checks remain active in Release. CTest also validates the pipeline run and CLI rejection diagnostics.

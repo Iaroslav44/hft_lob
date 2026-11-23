@@ -39,12 +39,35 @@ module moldudp64_packet_buffer #(
     localparam integer ADDR_W = (WORDS > 1) ? $clog2(WORDS) : 1;
     localparam [3:0] ERR_NONE = 4'd0, ERR_KEEP = 4'd1, ERR_CAPACITY = 4'd2,
                      ERR_HEADER = 4'd3, ERR_LENGTH = 4'd4, ERR_BODY = 4'd5,
-                     ERR_COUNT = 4'd6, ERR_SEQUENCE = 4'd7, ERR_ITCH_A = 4'd8,
+                     ERR_COUNT = 4'd6, ERR_SEQUENCE = 4'd7, ERR_ITCH = 4'd8,
                      ERR_UPSTREAM = 4'd9;
     localparam [2:0] RECEIVE = 3'd0, DECIDE = 3'd1, FETCH = 3'd2,
                      UNPACK = 3'd3, SEND = 3'd4;
     localparam [2:0] HEADER = 3'd0, LENGTH_HI = 3'd1, LENGTH_LO = 3'd2,
                      BODY = 3'd3, DONE = 3'd4;
+
+    // TotalView-ITCH 5.0 wire lengths. Extensions must carry the common header.
+    function automatic valid_itch_length(input [7:0] msg_type, input [15:0] length);
+        case (msg_type)
+            "S", "W":      valid_itch_length = length == 16'd12;
+            "B", "D":      valid_itch_length = length == 16'd19;
+            "Y", "N":      valid_itch_length = length == 16'd20;
+            "h":           valid_itch_length = length == 16'd21;
+            "X":           valid_itch_length = length == 16'd23;
+            "H":           valid_itch_length = length == 16'd25;
+            "L":           valid_itch_length = length == 16'd26;
+            "K":           valid_itch_length = length == 16'd28;
+            "E":           valid_itch_length = length == 16'd31;
+            "J", "U", "V": valid_itch_length = length == 16'd35;
+            "A", "C":      valid_itch_length = length == 16'd36;
+            "R":           valid_itch_length = length == 16'd39;
+            "F", "Q":      valid_itch_length = length == 16'd40;
+            "P":           valid_itch_length = length == 16'd44;
+            "O":           valid_itch_length = length == 16'd48;
+            "I":           valid_itch_length = length == 16'd50;
+            default:       valid_itch_length = length >= 16'd11;
+        endcase
+    endfunction
 
     generate
         if (MAX_PACKET_BYTES < 24 || MAX_PACKET_BYTES > 65528 ||
@@ -145,7 +168,9 @@ module moldudp64_packet_buffer #(
                         else
                             count_d = {count_d[7:0], byte_value};
                         if (header_pos_d == 5'd19) begin
-                            if (count_d == 16'd0 || count_d == 16'hffff) begin
+                            if (sequence_d == 64'd0) begin
+                                error_d = ERR_SEQUENCE;
+                            end else if (count_d == 16'd0 || count_d == 16'hffff) begin
                                 phase_d = DONE;
                             end else begin
                                 sequence_end = {1'b0, sequence_d} + {49'd0, count_d};
@@ -177,16 +202,16 @@ module moldudp64_packet_buffer #(
                     BODY: begin
                         if (body_pos_d == 16'd0) begin
                             type_d = byte_value;
-                            if (byte_value == 8'h41 && length_d != 16'd36)
-                                error_d = ERR_ITCH_A;
+                            if (!valid_itch_length(byte_value, length_d))
+                                error_d = ERR_ITCH;
                         end
                         if (type_d == 8'h41) begin
                             if (body_pos_d == 16'd19 && byte_value != 8'h42 && byte_value != 8'h53)
-                                error_d = ERR_ITCH_A;
+                                error_d = ERR_ITCH;
                             if (body_pos_d >= 16'd20 && body_pos_d <= 16'd23) begin
                                 quantity_d = {quantity_d[23:0], byte_value};
                                 if (body_pos_d == 16'd23 && quantity_d == 32'd0)
-                                    error_d = ERR_ITCH_A;
+                                    error_d = ERR_ITCH;
                             end
                         end
                         remaining_d = remaining_d - 16'd1;

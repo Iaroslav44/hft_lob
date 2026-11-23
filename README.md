@@ -1,6 +1,6 @@
 # HFT Market Data Pipeline
 
-A C++20 market data hot path: decode NASDAQ ITCH 5.0 Add Order messages, transfer them between threads through a bounded SPSC ring, and apply them to a single-instrument order book. On Windows, build and run the project inside WSL Linux.
+A C++20 market data project with an ITCH order book, MoldUDP64 file replay and an FPGA Add Order ingress. The two-thread benchmark measures a separate synthetic Add Order workload. On Windows, build and run inside WSL Linux.
 
 ## Repository layout
 
@@ -23,7 +23,7 @@ Source comments and diagnostics are written in English. Comments explain ownersh
 
 ## Build and run
 
-Requires CMake 3.20 or later, GCC or Clang with C++20 support, and POSIX threads.
+Requires CMake 3.20 or later, GCC or Clang with C++20 support, and POSIX threads. The replay integration tests use Python 3.
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -33,6 +33,23 @@ ctest --test-dir build --output-on-failure
 ./build/hft_pipeline 2 4
 ./build/hft_pipeline 2 4 32
 ```
+
+### Replay a session and recover a missing packet
+
+Generate a synthetic session with two bids at the same price, partial executions,
+a cancellation, a deletion and a replacement. Prices are integer ITCH units.
+
+```bash
+python3 examples/make_replay_demo.py build/demo
+./build/hft_replay --input build/demo/full.mold --snapshot-out build/demo/full.snap
+./build/hft_replay --input build/demo/gap.mold --recovery build/demo/repair.mold --snapshot-out build/demo/recovered.snap
+cmp build/demo/full.snap build/demo/recovered.snap
+```
+
+Use `--event-quotes` to see the bid and ask after each applied lifecycle event.
+The last quote has a bid at 9999 for 30 shares and an ask at 10003 for 7.
+The recovered snapshot must match the uninterrupted snapshot byte for byte.
+See [file format, checkpoints and recovery](docs/REPLAY.md) for replaying from a saved snapshot.
 
 The first two arguments select the producer and consumer CPUs. Both default to -1, which disables pinning. Select available CPUs explicitly for reproducible measurements; the process CPU mask is listed under `Cpus_allowed_list` in `/proc/self/status`. Invalid CPU arguments, CPUs outside the process mask and affinity failures produce a non-zero exit status.
 
@@ -119,7 +136,12 @@ The parser validates the pointer, available length, message type A, side B/S and
 
 `head(price, side)` and `tail(price, side)` expose each level's FIFO endpoints. `remove_order(slot)` removes an order; `execute_order(slot, qty)` reduces its quantity and releases the slot on full execution. Zero and excessive execution quantities are rejected. Released slots are reused, so callers must discard stale indices.
 
-Instrument routing, order-ID uniqueness and the exchange-ID-to-slot map belong to the caller. The host pipeline does not include network transport, sequence-gap recovery, decoders for other ITCH message types, best-price discovery or a matching engine. Optional FPGA integration components do not change the host benchmark's input source. The book supplies order storage and direct price-level access, owned by one thread.
+`FeedBook` selects one stock locate, maps exchange IDs to slots, and applies A/F,
+E/C, X, D and U messages. It reports the best price and aggregate resting shares
+on each side. An execution reduces the resting order at its book price even when
+the execution message reports a different trade price. A replacement acquires
+new FIFO priority. The bare `OrderBook` and the synthetic benchmark retain
+their slot-based interface.
 
 ## FPGA integration and verification
 
@@ -128,6 +150,13 @@ quarantines and validates complete MoldUDP64 packets, enforces session/sequence
 admission, and emits canonical 32-byte ITCH Add Order records. It supports
 backpressure and requires an external MAC/UDP/DMA shell. A single packet buffer
 and serialized replay bound storage but do not provide a line-rate guarantee.
+
+With `HFT_FPGA_TESTS=ON`, CTest drives the RTL and the C++ decoder with the
+same capture. It compares normalized Add Orders and packet completions, then
+applies the simulated DMA output to a second `FeedBook` and compares quotes
+and final FIFO state. Run `ctest --test-dir build-fpga -R hft_fpga_capture_comparison -V`
+to exercise this path alone. The FPGA book profile covers type A plus skipped
+administrative messages. See [packet completion and host ownership](docs/FPGA_COMPLETION.md).
 
 The `nexus_tcp_ip_stack` HLS top connects Ethernet frame admission, ARP, IPv4,
 ICMP Echo, the ETH TCP engine and an internal 64-session table. It exposes real
@@ -144,7 +173,7 @@ The original `nexus_network_stack_top` is retained only as a loopback fixture.
 See [FPGA_INTEGRATION.md](FPGA_INTEGRATION.md) for interfaces, dependency licenses,
 source retrieval, reset/recovery contracts and enclosing-system requirements.
 
-This integration revision was prepared without builds, runs, simulations, lint,
+The earlier TCP/IP integration revision was prepared without builds, runs, simulations, lint,
 synthesis or formal execution, as requested. The results below are historical;
 they do not validate the newly added components. The earlier audit is preserved
 in [FPGA_AUDIT.md](FPGA_AUDIT.md).
@@ -174,6 +203,10 @@ install drivers or enable device access. The integration recipes also work from
 an enclosing Vivado/FuseSoC project without using the host benchmark's CMake flow.
 
 ## Benchmark interpretation
+
+The throughput figures below predate the order-lifecycle and best-quote changes.
+They describe the recorded benchmark revisions; the replay and RTL simulation
+paths have separate correctness tests.
 
 The synthetic workload uses one instrument and 256 price levels: 128 bid levels below 128 ask levels, with quantities varying by level. The complete 36-byte wire tape is encoded and prefaulted before timing. The producer reads that tape and decodes into queue storage; the consumer appends each order to its price-level FIFO. One warm-up precedes 21 measured runs of 999999 messages.
 

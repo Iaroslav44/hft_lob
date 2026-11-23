@@ -1,7 +1,9 @@
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "nexus/md/itch_parser.h"
 
@@ -20,12 +22,11 @@ static_assert(offsetof(hft::MdAddOrder, locate) == 24);
 static_assert(offsetof(hft::MdAddOrder, is_buy) == 26);
 
 namespace detail {
-template <class T>
+template <hft::WireInteger T>
 [[nodiscard]] inline T read_event_le(const std::uint8_t* bytes) noexcept {
-    T value = 0;
-    for (std::size_t i = 0; i < sizeof(T); ++i) {
-        value |= static_cast<T>(static_cast<T>(bytes[i]) << (8 * i));
-    }
+    T value;
+    std::memcpy(&value, bytes, sizeof(value));
+    if constexpr (std::endian::native == std::endian::big) return hft::bswap(value);
     return value;
 }
 }  // namespace detail

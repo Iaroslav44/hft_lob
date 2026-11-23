@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -62,7 +63,8 @@ def main():
                     code = 124
                     timed_out = True
             status = status_file.read_text(encoding="utf-8").strip() if status_file.is_file() else ""
-            passed = code == 0 and status == "PASS"
+            # SBY may append the return code and elapsed seconds to its verdict.
+            passed = code == 0 and re.fullmatch(r"PASS(?:\s+0\s+[0-9]+)?", status) is not None
             report.append({"case": name, "mode": mode, "command": command,
                            "exit_code": code, "status": status, "passed": passed,
                            "timed_out": timed_out, "log": str(log)})

@@ -17,6 +17,7 @@ module session_gate_formal(input wire clk);
     wire [3:0] fault_code;
     wire [63:0] fault_sequence;
     wire [63:0] expected_sequence;
+    wire [79:0] stored_session;
     wire duplicate_pulse;
     wire accepted_pulse;
 
@@ -29,6 +30,7 @@ module session_gate_formal(input wire clk);
         .packet_sequence(packet_sequence), .packet_count(packet_count),
         .packet_error(packet_error), .recovery_needed(recovery_needed),
         .fault_code(fault_code), .fault_sequence(fault_sequence),
+        .formal_session(stored_session),
         .expected_sequence(expected_sequence), .duplicate_pulse(duplicate_pulse),
         .accepted_pulse(accepted_pulse)
     );
@@ -43,15 +45,14 @@ module session_gate_formal(input wire clk);
     wire heartbeat = packet_count == 0;
     wire end_session = packet_count == 16'hffff;
     wire [64:0] range_end = {1'b0, packet_sequence} + {49'd0, packet_count};
-    wire stale = (heartbeat || end_session) ?
-                 packet_sequence < expected_sequence :
-                 !range_end[64] && range_end <= {1'b0, expected_sequence};
+    wire stale = !end_session && (heartbeat ? packet_sequence < expected_sequence :
+                 !range_end[64] && range_end <= {1'b0, expected_sequence});
 
     // The public transaction contract gives malformed input priority over sequencing.
     reg [3:0] rejection;
     always @* begin
         rejection = 0;
-        if (packet_error != 0)
+        if (packet_error != 0 || packet_sequence == 0)
             rejection = 2;
         else if (packet_session != checkpoint_session)
             rejection = 3;
@@ -83,7 +84,7 @@ module session_gate_formal(input wire clk);
             seen_accept <= 0;
             seen_fault <= 0;
         end else begin
-            if (install) begin
+            if (install && cfg_next_sequence != 0) begin
                 checkpoint_session <= cfg_session;
                 seen_checkpoint <= 1;
             end
@@ -94,12 +95,17 @@ module session_gate_formal(input wire clk);
         end
 
         if (past_valid) begin
+            // An armed gate holds the last valid checkpoint, even across an idle interval.
+            if (!recovery_needed) begin
+                assert(stored_session == checkpoint_session);
+                assert(expected_sequence != 0);
+            end
             assert(cfg_ready == (rst_n && quiescent && !packet_valid));
             assert(packet_ready == rst_n);
             assert(packet_accept == admit);
             assert(!(duplicate_pulse && accepted_pulse));
 
-            if (!$past(rst_n)) begin
+            if (!rst_n || !$past(rst_n)) begin
                 assert(recovery_needed);
                 assert(expected_sequence == 0);
                 assert(fault_code == 1 && fault_sequence == 0);
@@ -108,7 +114,10 @@ module session_gate_formal(input wire clk);
                 assert(accepted_pulse == $past(admit && !heartbeat));
                 assert(duplicate_pulse == $past(discard_duplicate));
 
-                if ($past(install)) begin
+                if ($past(install && cfg_next_sequence == 0)) begin
+                    assert(recovery_needed && fault_code == 2 && fault_sequence == 0);
+                    assert(expected_sequence == $past(expected_sequence));
+                end else if ($past(install)) begin
                     assert(!recovery_needed);
                     assert(expected_sequence == $past(cfg_next_sequence));
                     assert(fault_code == 0 && fault_sequence == 0);

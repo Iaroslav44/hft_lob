@@ -5,7 +5,8 @@ cover
 [options]
 prove: mode prove
 cover: mode cover
-depth 32
+prove: depth 4
+cover: depth 32
 
 [engines]
 smtbmc z3

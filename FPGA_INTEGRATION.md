@@ -1,10 +1,10 @@
 # FPGA integration components
 
-This revision adds reusable components for a larger NIC/FPGA system. Source
-dependencies were retrieved at immutable commits. **No build, application run,
-simulation, lint, synthesis, formal proof or hardware validation was performed for
-this revision**, as requested. The earlier results in FPGA_AUDIT.md apply only to
-the earlier source state, not to these additions.
+The reusable components below fit inside a larger NIC/FPGA system. Source
+dependencies are pinned at immutable commits. The TCP/IP and vendor HLS
+integration was prepared by static inspection. The MoldUDP64 completion path
+has a separate [capture comparison and host consumer](docs/FPGA_COMPLETION.md).
+Historical results in FPGA_AUDIT.md describe their specified source revisions.
 
 ## Supplied components and external services
 
@@ -27,7 +27,7 @@ flowchart LR
 | Market data | `nexus_mold_ingress.sv`, bounded packet validation, session/sequence gate and ITCH A normalization | Ethernet/FCS, IP and UDP checksums, UDP payload extraction, feed serialization, buffering and packet-loss reporting |
 | TCP/IP | `integration/nexus_tcp_ip_stack.cpp` connects Ethernet admission, ARP, IPv4, ICMP Echo, the ETH TCP engine and a 64-session table | MAC/PHY, RX/TX memory, TCP application and reset coordination |
 | Encryption | `hls/security/nexus_aes256_gcm_encrypt.cpp` calls Vitis Security | Keys, unique IVs, record lengths, traffic policy and authenticated decryption if required |
-| Host events | `hw/fpga_event.h` decodes a canonical record without allocation | DMA descriptors, completion ownership, memory mapping and driver-specific synchronization |
+| Host events | `hw/fpga_event.h`, packet completion ABI and `FpgaBookSource` apply completed Add Order batches to the host book | Descriptor queues, buffer ownership, memory mapping and driver-specific synchronization |
 | Verification | Existing RTL regressions plus optional cocotb and SBY sources | Installing the selected toolchain and explicitly executing the prepared checks |
 
 The old XOR `aes_gcm_offload`, stream-loopback `tcp_toe_wrapper` and constant-output
@@ -143,7 +143,7 @@ See [the packet/decoder contracts](docs/FPGA_MARKET_DATA.md).
 ### Sequence admission and recovery
 
 After reset, `recovery_needed=1` and all packets are drained without order output.
-The control plane arms a specific 80-bit session and 64-bit next sequence using
+The control plane arms a specific 80-bit session and positive 64-bit next sequence using
 `cfg_valid/cfg_ready`. Configuration is accepted only when both packet processing
 and normalized output are idle; it wins over a simultaneous new input beat.
 
@@ -158,16 +158,19 @@ sequence number never wraps within a session.
 |---|---|
 | 0 | Armed; no fault latched |
 | 1 | No checkpoint installed after reset |
-| 2 | Packet validation failed, including a sequence-overflow parser error |
+| 2 | Invalid packet, zero packet sequence or zero checkpoint request |
 | 3 | Session mismatch |
 | 4 | Gap: packet starts after the expected sequence |
-| 5 | Partial overlap across the checkpoint |
+| 5 | Partial overlap or end marker behind the checkpoint |
 | 6 | Sequence overflow detected by the standalone admission gate |
 | 7 | End-of-session control packet at the checkpoint |
+| 8 | Internal decoder rejection after admission, requiring coordinated reset |
 
-A fault is sticky until an explicit new checkpoint. Heartbeats do not advance the
-checkpoint; an ahead-of-checkpoint heartbeat reports a gap. Older heartbeat/end
-markers are discarded. Duplicate suppression is useful for serialized A/B feeds,
+Gate faults persist until the next checkpoint request. An invalid zero request
+disarms the gate and preserves its last sequence. Heartbeats leave the checkpoint
+unchanged. A future heartbeat reports a gap. Older heartbeats are discarded,
+and an end marker behind the checkpoint raises fault 5.
+Duplicate suppression is useful for serialized A/B feeds,
 but it is not an automatic redundant-feed selector or gap-retransmission client.
 Do not directly connect the existing non-backpressured feed arbiter to this input.
 
@@ -175,8 +178,8 @@ Recovery must restore the book/snapshot and drain or invalidate outstanding DMA
 records before rearming. Reset aborts in-flight packets and may truncate a record;
 the external DMA engine must discard incomplete records, not publish completions
 for them. `accepted_pulse` reports packet admission, not DMA completion or a
-persistent recovery checkpoint. `decoder_reject` indicates a violated internal
-decoder contract and must be escalated by the enclosing system.
+persistent recovery checkpoint. An internal decoder rejection latches
+`recovery_needed`, fault 8 and the failed packet's first sequence until reset.
 
 ## DMA record ABI
 
@@ -198,6 +201,11 @@ each record. A NIC may put them in its completion descriptor or a separate event
 envelope; they are not silently inserted into the 32-byte record. Packet-last
 marks a record only if the packet's final source message was an Add Order. It is
 not an unconditional packet-completion marker.
+
+For host book publication, use the separate descriptor from
+`nexus_mold_ingress_with_completion`. It closes the source sequence range
+after all normalized records have transferred. The fixed wire format,
+ordering and reset requirements are in [FPGA_COMPLETION.md](docs/FPGA_COMPLETION.md).
 
 `nexus::hw::decode_fpga_add_order` accepts a completed 32-byte CPU-readable buffer,
 checks its fields and leaves the output unchanged on failure. It does not poll

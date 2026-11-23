@@ -21,14 +21,14 @@ SUITES = {
                   "parser_wire_models", "loopback_reset_contract"},
     },
     "ingress": {
-        "top": "nexus_mold_ingress",
+        "top": "nexus_mold_ingress_with_completion",
         "module": "test_ingress",
         "sources": [
             "market_data/moldudp64_packet_buffer.sv",
             "market_data/itch_a_normalizer.sv",
             "mold_session_gate.sv", "nexus_mold_ingress.sv",
         ],
-        "tests": {"mold_ingress_transactions"},
+        "tests": {"completion_backpressure_and_reset", "mold_ingress_transactions"},
     },
 }
 

@@ -1,10 +1,8 @@
 # Optional RTL verification
 
-These suites extend the existing Icarus regressions. They require explicitly
-selected optional tools; the normal C++ build does not need them. The sources and
-launch commands were prepared by static inspection only. No dependency
-installation, build, Python compilation, simulation, lint or formal execution was
-performed for this addition. There are no new passing-test or proof claims.
+These optional suites extend the directed Icarus regressions. The ingress
+simulation runs the production RTL with a Python driver. The formal tasks
+check the properties specified by their respective harnesses.
 
 The contracts in [FPGA_AUDIT.md](../FPGA_AUDIT.md) and
 [FPGA_MARKET_DATA.md](FPGA_MARKET_DATA.md) define the tested boundaries. The older
@@ -15,13 +13,13 @@ establishes Ethernet/IP/UDP checksum correctness or MAC FCS validation.
 ## Seeded cocotb regressions
 
 Direct dependencies are pinned in [requirements.txt](../tests/rtl/requirements.txt):
-cocotb 2.1.0 and cocotbext-axi 0.1.28. The launch API was reviewed against the
-cocotb 2.1.0 documentation; the pair has not been exercised in this workspace.
+cocotb 2.1.0 and cocotbext-axi 0.1.28. The ingress tests use the cocotb driver
+and have run under Icarus in WSL with seeds 20261011 and 1592594996.
 Use Linux Python 3.10+ with working Icarus 11+, or a compatible Verilator
 installation (cocotb 2.1 requires Verilator 5.036+). The simulator is a separate
 dependency.
 
-Prepared commands, **not executed**:
+Run the seeded regressions with the following commands.
 
 ~~~bash
 python3 -m venv .tools/rtl-venv
@@ -59,7 +57,7 @@ The standalone suite contains four tests:
 - The loopback test checks combinational payload/last preservation and valid
   masking during asserted reset.
 
-The ingress suite drives the real nexus_mold_ingress top with independent
+The ingress suite drives the `nexus_mold_ingress_with_completion` top with independent
 MoldUDP64 and ITCH byte encoders. It checks the exact four-word little-endian
 record, all 80 session bits, per-message sequence, packet-last metadata, output
 stability under backpressure, input valid gaps, whole-packet duplicate drops,
@@ -71,6 +69,10 @@ heartbeat/end-session handling, and reset of held output. The integrated overflo
 error is fault code 2: packet validation rejects it before the gate's standalone
 sequence-end case. Decoder rejects are forbidden for packets accepted by this
 validated path.
+
+The completion test stalls the descriptor channel, checks all five fields
+through the stall and consumes the descriptor exactly once. A reset with a
+heartbeat pending discards the descriptor before the next checkpoint is installed.
 
 Each test has a simulation-time deadline. The ingress driver also bounds every
 handshake/drain loop, allowing generous latency for serial replay from RAM.
@@ -92,7 +94,7 @@ Install a coherent SymbiYosys/Yosys/SMTBMC/Z3 toolchain on Linux first. The
 existing YoWASP synthesis command alone does not provide this formal stack.
 The runner never installs or downloads dependencies.
 
-Prepared commands, **not executed**:
+Run the formal checks for all components or for a selected case.
 
 ~~~bash
 python3 tests/rtl/formal/run.py --build-dir build-rtl-formal
@@ -131,7 +133,9 @@ end-session, blocked traffic during recovery, and explicit rearm. The quiescent
 input is an unconstrained administrative indication; proving that the enclosing
 pipeline asserts it only after draining remains outside this standalone harness.
 
-The configured proof depth is 32. In prove mode this bounds search and induction
+The session-gate induction depth is 4. Its invariant ties the armed gate to
+the installed session and requires a positive sequence. The other proof tasks
+and all cover tasks use depth 32. In prove mode the depth bounds search and induction
 effort; success must include a completed proof. A bounded run, induction failure,
 unknown result or timeout is not a proof. Cover establishes reachability only.
 The runner requires a successful SBY status and a zero process exit code.

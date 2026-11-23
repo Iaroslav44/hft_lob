@@ -9,10 +9,10 @@ The implementation consists of:
 - `src/nexus/fpga/market_data/moldudp64_packet_buffer.sv`
 - `src/nexus/fpga/market_data/itch_a_normalizer.sv`
 
-These files have received source-level review only. No compilation, lint,
-simulation, synthesis, timing analysis or hardware execution was performed for
-this addition, as requested. Earlier verification results for other files do not
-cover these modules.
+The directed Icarus benches and seeded cocotb ingress suite exercise both
+modules, including packet admission, downstream stalls and coordinated reset.
+See [the verification targets](FPGA_VERIFICATION.md) and
+[the host comparison](FPGA_COMPLETION.md).
 
 ## Stream and reset contract
 
@@ -81,8 +81,8 @@ buffer never infers that one feed is a duplicate of another from arrival time.
 | 4 | Final byte arrives halfway through a two-byte message length |
 | 5 | A declared message body is truncated |
 | 6 | Declared blocks are missing, or bytes remain after the declared blocks |
-| 7 | `sequence + count` overflows 64 bits for a data packet |
-| 8 | An ITCH A block has length other than 36, invalid B/S side or zero shares |
+| 7 | Zero first sequence in any packet, or a data packet whose `sequence + count` overflows 64 bits |
+| 8 | Invalid ITCH message length, or type A with an invalid side or zero shares |
 | 9 | Upstream asserted the bad-frame marker on an accepted input beat |
 
 The first error detected is retained. Only the count's exact number of blocks is
@@ -96,10 +96,11 @@ the 20-byte header, expose a successful packet decision, and produce no message
 frames regardless of `packet_accept`. Their interpretation belongs to the
 external controller. Count `ffff` is never treated as 65535 message blocks.
 
-Every A block is validated during reception, even if it is the final block after
-several valid A blocks. Therefore a malformed later A prevents all earlier A
-blocks in that packet from being published. Non-A bodies remain opaque: this is
-not validation of every ITCH message type or instrument field.
+During reception, every known TotalView-ITCH 5.0 type must have its specified
+wire length. Unknown types require the 11-byte common header. Zero-length Mold
+blocks contain no ITCH message. Type A also requires a B/S side and positive
+shares. The FPGA skips the contents of other types after checking their length.
+A malformed final block quarantines the entire packet, including earlier orders.
 
 ## Message replay
 
@@ -157,6 +158,10 @@ metadata on all four record beats. If a packet ends with a skipped non-A message
 no order record has `m_order_packet_last=1`; it must not be used as an unconditional
 packet-completion notification. Reset and accepted packet replay cannot retract
 records already consumed downstream.
+
+The [packet completion interface](FPGA_COMPLETION.md) reports the number of
+accepted Add Orders and the full source sequence range, including packets
+ending in skipped messages and packets that emitted no records.
 
 The buffer's `idle` means no received partial packet, pending decision or replay.
 The normalizer's `idle` means no partial message or pending record. A controller

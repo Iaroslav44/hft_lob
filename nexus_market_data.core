@@ -13,3 +13,6 @@ targets:
   default:
     filesets: [rtl]
     toplevel: nexus_mold_ingress
+  completion:
+    filesets: [rtl]
+    toplevel: nexus_mold_ingress_with_completion

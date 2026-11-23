@@ -125,7 +125,7 @@ add_executable(stress_test_ubsan tests/stress_test.cpp)
 target_link_libraries(stress_test_ubsan PRIVATE hft_core_ubsan)
 
 # Boundary regressions exercise the same source under each existing runtime.
-set(hft_boundary_components disruptor cxl flat_order_map vwap feed_book)
+set(hft_boundary_components disruptor cxl flat_order_map vwap feed_book fpga_completion fpga_book_source)
 foreach(component IN LISTS hft_boundary_components)
   add_executable(hft_${component}_tests tests/test_${component}.cpp)
   target_link_libraries(hft_${component}_tests PRIVATE hft_core)
@@ -140,6 +140,8 @@ if(HFT_FPGA_TESTS)
   target_link_libraries(hft_fpga_host_tests PRIVATE hft_core)
   add_executable(hft_fpga_event_tests tests/test_fpga_event.cpp)
   target_link_libraries(hft_fpga_event_tests PRIVATE hft_core)
+  add_executable(hft_fpga_reference tests/fpga_reference.cpp)
+  target_link_libraries(hft_fpga_reference PRIVATE hft_core)
 endif()
 
 # ==============================================================================
@@ -154,6 +156,12 @@ if(BUILD_TESTING)
   if(HFT_FPGA_TESTS)
     add_test(NAME hft_fpga_host_tests COMMAND hft_fpga_host_tests)
     add_test(NAME hft_fpga_event_tests COMMAND hft_fpga_event_tests)
+    add_test(NAME hft_fpga_capture_comparison COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/rtl/compare_capture.py"
+      --reference "$<TARGET_FILE:hft_fpga_reference>"
+      --check-boundaries
+      --build-dir "${CMAKE_CURRENT_BINARY_DIR}/rtl-capture")
+    set_tests_properties(hft_fpga_capture_comparison PROPERTIES TIMEOUT 120)
     add_test(NAME hft_rtl_tests COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/rtl/run_tests.py"
       --build-dir "${CMAKE_CURRENT_BINARY_DIR}/rtl")

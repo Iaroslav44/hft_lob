@@ -24,6 +24,9 @@ module mold_session_gate (
     output reg  [3:0]  fault_code,
     output reg  [63:0] fault_sequence,
     output reg  [63:0] expected_sequence,
+`ifdef FORMAL
+    output wire [79:0] formal_session,
+`endif
     output reg         duplicate_pulse,
     output reg         accepted_pulse
 );
@@ -37,13 +40,15 @@ module mold_session_gate (
 
     reg armed;
     reg [79:0] session;
+`ifdef FORMAL
+    assign formal_session = session;
+`endif
     wire heartbeat = packet_count == 16'd0;
     wire session_end = packet_count == 16'hffff;
     wire [64:0] packet_end = {1'b0, packet_sequence} + {49'd0, packet_count};
     wire stale_data = !heartbeat && !session_end && !packet_end[64] &&
                       packet_end[63:0] <= expected_sequence;
-    wire stale_control = (heartbeat || session_end) &&
-                         packet_sequence < expected_sequence;
+    wire stale_control = heartbeat && packet_sequence < expected_sequence;
     wire duplicate = stale_data || stale_control;
 
     assign cfg_ready = rst_n && quiescent && !packet_valid;
@@ -54,7 +59,7 @@ module mold_session_gate (
                            packet_sequence == expected_sequence && !session_end &&
                            !packet_end[64];
 
-    always @(posedge clk) begin
+    always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             armed <= 1'b0;
             session <= 80'd0;
@@ -67,14 +72,16 @@ module mold_session_gate (
             duplicate_pulse <= 1'b0;
             accepted_pulse <= 1'b0;
             if (cfg_valid && cfg_ready) begin
-                armed <= 1'b1;
-                session <= cfg_session;
-                expected_sequence <= cfg_next_sequence;
-                fault_code <= 4'd0;
+                armed <= cfg_next_sequence != 0;
+                if (cfg_next_sequence != 0) begin
+                    session <= cfg_session;
+                    expected_sequence <= cfg_next_sequence;
+                end
+                fault_code <= cfg_next_sequence == 0 ? FAULT_MALFORMED : 4'd0;
                 fault_sequence <= 64'd0;
             end else if (packet_valid && packet_ready && armed) begin
                 // A fault is sticky. No later packet can silently heal a gap.
-                if (packet_error != 4'd0) begin
+                if (packet_error != 4'd0 || packet_sequence == 0) begin
                     armed <= 1'b0;
                     fault_code <= FAULT_MALFORMED;
                     fault_sequence <= packet_sequence;

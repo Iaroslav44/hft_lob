@@ -40,10 +40,13 @@ class IngressDriver:
         self.dut = dut
         self.rng = random.Random(seed)
         self.force_ready = None
+        self.completion_ready = True
         self.expected = []
         self.words = []
         self.record_metadata = None
         self.held_output = None
+        self.held_completion = None
+        self.completions = []
         self.received = []
         self.accepted = 0
         self.duplicates = 0
@@ -57,6 +60,7 @@ class IngressDriver:
         dut.s_axis_tlast.value = 0
         dut.s_axis_tuser.value = 0
         dut.m_axis_tready.value = 0
+        dut.m_completion_ready.value = 0
         dut.cfg_valid.value = 0
         dut.cfg_session.value = 0
         dut.cfg_next_sequence.value = 0
@@ -73,6 +77,7 @@ class IngressDriver:
         dut.s_axis_tuser.value = beat[3] if beat else 0
         ready = self.force_ready if self.force_ready is not None else self.rng.randrange(3) != 0
         dut.m_axis_tready.value = ready
+        dut.m_completion_ready.value = self.completion_ready
         dut.cfg_valid.value = config is not None
         if config is not None:
             dut.cfg_session.value = int.from_bytes(config[0], "big")
@@ -81,6 +86,7 @@ class IngressDriver:
         input_accepted = beat is not None and bool(int(dut.s_axis_tready.value))
         config_accepted = config is not None and bool(int(dut.cfg_ready.value))
         output_valid = bool(int(dut.m_axis_tvalid.value))
+        completion_valid = bool(int(dut.m_completion_valid.value))
         output = None
         if output_valid:
             output = (int(dut.m_axis_tdata.value), int(dut.m_axis_tkeep.value),
@@ -88,11 +94,25 @@ class IngressDriver:
                       int(dut.m_order_sequence.value), int(dut.m_order_packet_last.value))
         if reset:
             assert not output_valid and not int(dut.s_axis_tready.value)
+            assert not completion_valid, "Reset exposed a completion"
             assert not int(dut.cfg_ready.value)
             self.held_output = None
+            self.held_completion = None
             self.words.clear()
             self.record_metadata = None
         else:
+            completion = None
+            if completion_valid:
+                completion = (int(dut.m_completion_session.value),
+                              int(dut.m_completion_first_sequence.value), int(dut.m_completion_next_sequence.value),
+                              int(dut.m_completion_message_count.value), int(dut.m_completion_record_count.value))
+                assert not (output_valid or int(dut.cfg_ready.value) or int(dut.s_axis_tready.value)
+                            or int(dut.idle.value)), "Completion released packet ownership early"
+                if self.completion_ready:
+                    self.completions.append(completion)
+            if self.held_completion is not None:
+                assert completion == self.held_completion, "Completion changed while stalled"
+            self.held_completion = None if self.completion_ready else completion
             if self.held_output is not None:
                 assert output_valid and output == self.held_output, "Output changed while stalled"
             self.held_output = output if output_valid and not ready else None
@@ -171,6 +191,47 @@ class IngressDriver:
         assert int(self.dut.expected_sequence.value) == expected_sequence
 
 
+@cocotb.test(timeout_time=1, timeout_unit="ms")
+async def completion_backpressure_and_reset(dut):
+    driver = IngressDriver(dut, int(os.environ.get("HFT_RTL_SEED", "20261011")))
+    await driver.reset()
+    await driver.configure(700)
+    add, record = add_order(1, 12, 300, 9, 7)
+    session = int.from_bytes(SESSION, "big")
+    driver.completion_ready = False
+    driver.expect(record, 700, 0)
+    await driver.send(mold_packet(700, (add, b"")))
+
+    async def wait_held(expected):
+        for _ in range(512):
+            await driver.cycle()
+            if driver.held_completion is not None:
+                assert driver.held_completion == expected
+                return
+        raise AssertionError("Missing completion under backpressure")
+
+    descriptor = (session, 700, 702, 2, 1)
+    await wait_held(descriptor)
+    assert len(driver.received) == 1 and not driver.expected
+    for _ in range(8):
+        _, configured = await driver.cycle(config=(SESSION, 900))
+        assert not configured
+    assert not driver.completions
+    driver.completion_ready = True
+    await driver.drain()
+    assert driver.completions == [descriptor]
+
+    driver.completion_ready = False
+    await driver.send(mold_packet(702, control=0))
+    await wait_held((session, 702, 702, 0, 0))
+    await driver.reset()
+    driver.completion_ready = True
+    await driver.configure(900)
+    await driver.send(mold_packet(900, control=0))
+    await driver.drain()
+    assert driver.completions == [descriptor, (session, 900, 900, 0, 0)]
+
+
 @cocotb.test(timeout_time=10, timeout_unit="ms")
 async def mold_ingress_transactions(dut):
     seed = int(os.environ.get("HFT_RTL_SEED", "20261011"))
@@ -179,7 +240,8 @@ async def mold_ingress_transactions(dut):
     first, first_record = add_order(0, 0x010203040506, 0, 1, 0x1234)
     second, second_record = add_order(0xFEDCBA9876543210, 0xFFFFFFFFFFFF,
                                     0xF1234567, 0x87654321, 0xFEDC, False)
-    packet = mold_packet(100, (first, b"S\x00\x01", b"", second))
+    system_event = b"S" + bytes(10) + b"O"
+    packet = mold_packet(100, (first, system_event, b"", second))
     await driver.reset()
     await driver.configure(100, competing_beat=wire_beats(packet)[0])
     driver.expect(first_record, 100, 0)
@@ -225,6 +287,9 @@ async def mold_ingress_transactions(dut):
         mold_packet(200, (first, bytes(malformed_side))),
         mold_packet(200, (first, bytes(malformed_quantity))),
         mold_packet(200, (first, b"A")),
+        mold_packet(200, (first, system_event[:-1])),
+        mold_packet(200, (first, system_event + b"\0")),
+        mold_packet(200, (first, b"Z" + bytes(9))),
         mold_packet(200, (first,))[:-1],
         SESSION + (200).to_bytes(8, "big") + b"\0\1\0",
         mold_packet(200, (first,)) + b"\0",
@@ -306,14 +371,14 @@ async def mold_ingress_transactions(dut):
 
     # The default 2048-byte store must quarantine an oversized opaque message.
     await driver.configure(600)
-    await driver.send(mold_packet(600, (b"S" + bytes(2048),)))
+    await driver.send(mold_packet(600, (b"Z" + bytes(2048),)))
     await driver.drain()
     driver.fault(2, 600)
 
     # Packet-last describes the original block, not the last surviving A record.
     await driver.configure(600)
     driver.expect(first_record, 600, 0)
-    await driver.send(mold_packet(600, (first, b"S")))
+    await driver.send(mold_packet(600, (first, system_event)))
     await driver.drain()
     assert int(dut.expected_sequence.value) == 602
 
@@ -342,3 +407,18 @@ async def mold_ingress_transactions(dut):
     await driver.drain()
     assert int(dut.expected_sequence.value) == 501
     assert driver.rejects == 0, "Packet validation must prevent malformed A replay"
+
+    # Non-A bodies are opaque to the FPGA, but their wire lengths are checked
+    # before admission. Include a header-only extension and an empty Mold block.
+    skipped = [
+        (b"S", 12), (b"R", 39), (b"H", 25), (b"Y", 20), (b"L", 26),
+        (b"V", 35), (b"W", 12), (b"K", 28), (b"J", 35), (b"h", 21),
+        (b"F", 40), (b"E", 31), (b"C", 36), (b"X", 23), (b"D", 19),
+        (b"U", 35), (b"P", 44), (b"Q", 40), (b"B", 19), (b"I", 50),
+        (b"N", 20), (b"O", 48), (b"Z", 11),
+    ]
+    messages = [kind + bytes(size - 1) for kind, size in skipped] + [b""]
+    await driver.send(mold_packet(501, messages))
+    await driver.drain()
+    assert not int(dut.recovery_needed.value)
+    assert int(dut.expected_sequence.value) == 501 + len(messages)
