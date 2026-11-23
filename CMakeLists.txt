@@ -94,6 +94,9 @@ add_executable(hft_pipeline src/main.cpp)
 target_link_libraries(hft_pipeline PRIVATE hft_core)
 target_compile_definitions(hft_pipeline PRIVATE HFT_QUEUE_CAPACITY=${HFT_QUEUE_CAPACITY})
 
+add_executable(hft_replay src/replay_main.cpp)
+target_link_libraries(hft_replay PRIVATE hft_core)
+
 add_executable(hft_tests tests/test_main.cpp)
 target_link_libraries(hft_tests PRIVATE hft_core)
 
@@ -133,7 +136,6 @@ foreach(component IN LISTS hft_boundary_components)
 endforeach()
 
 if(HFT_FPGA_TESTS)
-  find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_executable(hft_fpga_host_tests tests/test_fpga_host.cpp src/nexus/hls/hls4ml_predictor.cpp)
   target_link_libraries(hft_fpga_host_tests PRIVATE hft_core)
   add_executable(hft_fpga_event_tests tests/test_fpga_event.cpp)
@@ -145,6 +147,10 @@ endif()
 # ==============================================================================
 include(CTest)
 if(BUILD_TESTING)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME hft_replay_tests COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_replay.py" --program "$<TARGET_FILE:hft_replay>")
+  set_tests_properties(hft_replay_tests PROPERTIES TIMEOUT 120)
   if(HFT_FPGA_TESTS)
     add_test(NAME hft_fpga_host_tests COMMAND hft_fpga_host_tests)
     add_test(NAME hft_fpga_event_tests COMMAND hft_fpga_event_tests)
@@ -162,6 +168,12 @@ if(BUILD_TESTING)
   else()
     set(SANITIZER_WRAPPER "")
   endif()
+
+  add_executable(hft_replay_asan src/replay_main.cpp)
+  target_link_libraries(hft_replay_asan PRIVATE hft_core_asan)
+  add_test(NAME hft_replay_tests_asan COMMAND ${SANITIZER_WRAPPER} "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_replay.py" --program "$<TARGET_FILE:hft_replay_asan>")
+  set_tests_properties(hft_replay_tests_asan PROPERTIES TIMEOUT 120)
 
   # Standard Unit and Pipeline Smoke Tests
   add_test(NAME hft_tests COMMAND hft_tests)
