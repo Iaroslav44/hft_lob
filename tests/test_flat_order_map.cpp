@@ -93,6 +93,20 @@ void test_capacity_and_updates() {
     CHECK(map.get(22) == 202 && map.get(33) == 3);
 }
 
+void test_lazy_slot_admission() {
+    FlatOrderMap map(2);
+    unsigned calls{};
+    auto create = [&]() noexcept { return ++calls; };
+    CHECK(!map.try_emplace_slot(0, []() noexcept { return 0u; }));
+    CHECK(map.try_emplace_slot(0, create));
+    CHECK(!map.try_emplace_slot(0, create));
+    CHECK(map.try_emplace_slot(42, create));
+    CHECK(!map.try_emplace_slot(71, create));
+    CHECK(calls == 2 && map.extract(0) == 1 && map.extract(0) == 0);
+    CHECK(map.try_emplace_slot(71, create));
+    CHECK(map.extract(42) == 2 && map.extract(71) == 3);
+}
+
 void test_collision_update_after_erase() {
     FlatOrderMap map(4);
     const auto keys = colliding_keys(7, 7, 6);
@@ -240,6 +254,7 @@ void test_reference_model() {
 int main() {
     test_full_key_domain();
     test_capacity_and_updates();
+    test_lazy_slot_admission();
     test_collision_update_after_erase();
     test_wrapped_cluster_deletion();
     test_churn_and_absent_queries();

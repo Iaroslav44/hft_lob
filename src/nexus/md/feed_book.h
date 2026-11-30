@@ -59,7 +59,9 @@ public:
     }
 
     [[nodiscard]] IngestResult apply_add(const MdAddOrder& message) noexcept {
-        return add(message, false, 0);
+        if (message.locate != locate_) return IngestResult::Skipped;
+        if (message.is_buy > 1 || (message.ts_ns >> 48) != 0) return IngestResult::Invalid;
+        return add(message.order_id, message.price, message.qty, message.is_buy != 0, false, 0);
     }
 
     // Each rejected message leaves all order, FIFO, ID-map and quote state intact.
@@ -77,23 +79,18 @@ private:
     [[nodiscard]] IngestResult apply_parsed(const ItchOrderEvent& event) noexcept {
         if (event.locate != locate_) return IngestResult::Skipped;
 
-        if (event.type == 'A' || event.type == 'F') {
-            const MdAddOrder message{event.order_id, event.ts_ns, event.price, event.qty,
-                                     event.locate, event.is_buy};
-            return add(message, event.attributed, event.attribution);
-        }
+        if (event.type == 'A' || event.type == 'F')
+            return add(event.order_id, event.price, event.qty, event.is_buy != 0, event.attributed, event.attribution);
 
+        if (event.type == 'D') {
+            const auto slot = storage_->ids.extract(event.order_id);
+            return storage_->book.remove_order(slot) ? IngestResult::Applied : IngestResult::Invalid;
+        }
         const auto slot = storage_->ids.get(event.order_id);
         const Order* const order = storage_->book.get_order(slot);
         if (order == nullptr) return IngestResult::Invalid;
-        if (event.type == 'D') {
-            (void)storage_->book.remove_order(slot);
-            storage_->ids.erase(event.order_id);
-            return IngestResult::Applied;
-        }
         if (event.type == 'U') {
-            if (!valid_price(event.price) || contains_id(event.replacement_id))
-                return IngestResult::Invalid;
+            if (contains_id(event.replacement_id)) return IngestResult::Invalid;
             // Reusing this live slot makes replacement possible even at capacity.
             // The ID table admits at least capacity() keys, so reinsertion cannot fail.
             if (!storage_->book.replace_order(slot, event.replacement_id, event.price, event.qty))
@@ -129,6 +126,14 @@ public:
     [[nodiscard]] bool import_orders(std::span<const RestingOrder> orders) {
         if (orders.size() > capacity()) return false;
         FeedBook staged(locate_, base_price(), capacity());
+        if (!staged.load_initial_orders(orders)) return false;
+        storage_.swap(staged.storage_);
+        return true;
+    }
+
+private:
+    // The owner must discard this unpublished book on failure.
+    [[nodiscard]] bool load_initial_orders(std::span<const RestingOrder> orders) noexcept {
         const RestingOrder* previous = nullptr;
         for (const RestingOrder& order : orders) {
             if (order.is_buy > 1 || order.attributed > 1 ||
@@ -136,31 +141,20 @@ public:
             if (previous != nullptr &&
                 (order.price < previous->price ||
                  (order.price == previous->price && order.is_buy > previous->is_buy))) return false;
-            const MdAddOrder message{order.order_id, 0, order.price, order.qty, locate_, order.is_buy};
-            if (staged.add(message, order.attributed != 0, order.attribution) != IngestResult::Applied)
+            if (add(order.order_id, order.price, order.qty, order.is_buy != 0,
+                    order.attributed != 0, order.attribution) != IngestResult::Applied)
                 return false;
             previous = &order;
         }
-        storage_.swap(staged.storage_);
         return true;
     }
 
-private:
-    [[nodiscard]] bool valid_price(std::uint32_t price) const noexcept {
-        return price >= base_price();
-    }
-
-    [[nodiscard]] IngestResult add(const MdAddOrder& message, bool attributed,
-                                    std::uint32_t attribution) noexcept {
-        if (message.locate != locate_) return IngestResult::Skipped;
-        if (message.qty == 0 || message.is_buy > 1 || (message.ts_ns >> 48) != 0 ||
-            !valid_price(message.price) || contains_id(message.order_id) || size() == capacity())
-            return IngestResult::Invalid;
-        const auto slot = storage_->book.add_order(message.order_id, message.price, message.qty,
-                                                   message.is_buy != 0, attributed, attribution);
-        // Both capacities and uniqueness were checked before either structure changed.
-        (void)storage_->ids.try_insert(message.order_id, slot);
-        return IngestResult::Applied;
+    [[nodiscard]] IngestResult add(std::uint64_t id, std::uint32_t price, std::uint32_t qty,
+                                   bool buy, bool attributed, std::uint32_t attribution) noexcept {
+        const bool inserted = storage_->ids.try_emplace_slot(id, [&]() noexcept {
+            return storage_->book.add_order(id, price, qty, buy, attributed, attribution);
+        });
+        return inserted ? IngestResult::Applied : IngestResult::Invalid;
     }
 };
 

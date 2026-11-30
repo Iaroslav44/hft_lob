@@ -33,22 +33,31 @@ public:
     // No allocation or exception on this path. Rejection leaves the map unchanged;
     // an existing key can always be updated, including at the admission limit.
     [[nodiscard]] bool try_insert(std::uint64_t key, std::uint32_t value) noexcept {
-        std::size_t idx = hash(key) & mask_;
-        for (std::size_t probes = 0; probes < entries_.size(); ++probes) {
-            Entry& entry = entries_[idx];
-            if (!entry.occupied) {
-                if (size_ >= max_size_) return false;
-                entry = Entry{key, value, true};
-                ++size_;
-                return true;
-            }
-            if (entry.key == key) {
-                entry.value = value;
-                return true;
-            }
-            idx = (idx + 1) & mask_;
+        const auto idx = find_bucket(key);
+        if (idx == entries_.size()) return false;
+        auto& entry = entries_[idx];
+        if (entry.occupied) {
+            entry.value = value;
+            return true;
         }
-        return false;
+        if (size_ >= max_size_) return false;
+        entry = {key, value, true};
+        ++size_;
+        return true;
+    }
+
+    // Create a book slot only after finding a free bucket. A zero slot rejects
+    // the order and leaves the bucket free. The factory must not re-enter the map.
+    template<class MakeSlot>
+    [[nodiscard]] bool try_emplace_slot(std::uint64_t key, MakeSlot&& make_slot) noexcept(noexcept(make_slot())) {
+        if (size_ >= max_size_) return false;
+        const auto idx = find_bucket(key);
+        if (idx == entries_.size() || entries_[idx].occupied) return false;
+        const std::uint32_t slot = make_slot();
+        if (!slot) return false;
+        entries_[idx] = {key, slot, true};
+        ++size_;
+        return true;
     }
 
     // Compatibility entry point; use try_insert() when capacity failure is expected.
@@ -57,30 +66,32 @@ public:
     }
 
     [[nodiscard]] std::uint32_t get(std::uint64_t key) const noexcept {
-        std::size_t idx = hash(key) & mask_;
-        for (std::size_t probes = 0; probes < entries_.size(); ++probes) {
-            const Entry& entry = entries_[idx];
-            if (!entry.occupied) return 0;
-            if (entry.key == key) return entry.value;
-            idx = (idx + 1) & mask_;
-        }
-        return 0;
+        const auto idx = find_bucket(key);
+        return idx != entries_.size() && entries_[idx].occupied ? entries_[idx].value : 0;
     }
 
-    void erase(std::uint64_t key) noexcept {
-        std::size_t idx = hash(key) & mask_;
-        for (std::size_t probes = 0; probes < entries_.size(); ++probes) {
-            if (!entries_[idx].occupied) return;
-            if (entries_[idx].key == key) {
-                close_hole(idx);
-                --size_;
-                return;
-            }
-            idx = (idx + 1) & mask_;
-        }
+    // Remove the key and return its former value, or zero for an absent key.
+    [[nodiscard]] std::uint32_t extract(std::uint64_t key) noexcept {
+        const auto idx = find_bucket(key);
+        if (idx == entries_.size() || !entries_[idx].occupied) return 0;
+        const auto value = entries_[idx].value;
+        close_hole(idx);
+        --size_;
+        return value;
     }
+
+    void erase(std::uint64_t key) noexcept { (void)extract(key); }
 
 private:
+    [[nodiscard]] std::size_t find_bucket(std::uint64_t key) const noexcept {
+        if (entries_.empty()) return 0;
+        auto idx = hash(key) & mask_;
+        // The admission limit always leaves an empty bucket to end the search.
+        while (entries_[idx].occupied && entries_[idx].key != key)
+            idx = (idx + 1) & mask_;
+        return idx;
+    }
+
     [[nodiscard]] static std::size_t bucket_count(std::size_t capacity) {
         const std::size_t limit = std::vector<Entry>{}.max_size();
         if (capacity > limit / 2)

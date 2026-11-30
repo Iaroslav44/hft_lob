@@ -11,8 +11,8 @@
 
 namespace hft {
 
-// Eight consecutive price ticks share a bitmap. A path-compressed binary trie
-// indexes occupied pages on each side; a search tests at most 29 key bits.
+// Near ticks use direct levels. Outside the band, eight consecutive ticks
+// share a page and a path-compressed trie tests at most 29 key bits per lookup.
 class SparsePriceLevels {
 public:
     struct Level {
@@ -63,15 +63,17 @@ private:
         const T& operator[](std::uint32_t id) const noexcept { return slots_[id].value; }
     };
 
-    // Bind a compact dense band on the first order. Directory entries for
-    // these prices refer to the same levels, so BBO and snapshots still have
-    // one ordered index. Distant prices use pooled levels.
+    // Dense ticks use two bitmap levels. Opening or closing a level inside
+    // the band never allocates or recycles a sparse page.
     static constexpr unsigned max_dense_ticks = 512;
     Level* dense_;
     unsigned dense_ticks_;
     const std::uint32_t floor_;
     static constexpr std::uint64_t unbound = std::uint64_t{1} << 32;
     std::uint64_t dense_base_{unbound};
+    std::uint64_t occupied_ticks_[2][max_dense_ticks / 64]{};
+    unsigned occupied_words_[2]{};
+    unsigned best_dense_[2]{};
     Pool<Level> levels_;
     Pool<Page> pages_;
     Pool<Branch> branches_;
@@ -79,9 +81,6 @@ private:
 
     static unsigned dense_ticks(std::uint32_t capacity) noexcept {
         return std::min(max_dense_ticks, capacity);
-    }
-    const Level& level(std::uint32_t id) const noexcept {
-        return id & branch_tag ? dense_[id ^ branch_tag] : levels_[id];
     }
     HFT_ALWAYS_INLINE Level* dense_level(std::uint32_t price, bool buy) const noexcept {
         const auto offset = std::uint64_t{price} - dense_base_;
@@ -171,14 +170,14 @@ private:
         void advance() noexcept { descend(depth_ ? deferred_[--depth_] : 0U); }
     };
 
-    std::uint32_t ensure_level(std::uint32_t price, unsigned side, std::uint32_t dense_id) noexcept {
+    std::uint32_t ensure_sparse(std::uint32_t price, unsigned side) noexcept {
         const auto key = price >> page_bits;
         auto page = leaf(roots_[side], key);
         if (!page || pages_[page].key != key) page = insert_page(side, key, page);
         auto& p = pages_[page];
         const auto offset = price % page_size;
         if (!p.levels[offset]) {
-            p.levels[offset] = dense_id ? dense_id : levels_.acquire();
+            p.levels[offset] = levels_.acquire();
             p.occupied |= 1U << offset;
         }
         return p.levels[offset];
@@ -191,7 +190,7 @@ private:
             dense_base_ = std::max(floor_, price > margin ? price - margin : 0U);
         }
         if (auto* slot = dense_level(price, buy)) return slot;
-        return &levels_[ensure_level(price, !buy, 0)];
+        return &levels_[ensure_sparse(price, !buy)];
     }
 
 public:
@@ -211,9 +210,15 @@ public:
         if (auto* slot = dense_level(price, buy)) return slot;
         return outside_band(price, buy);
     }
-    [[gnu::noinline]] void mark(std::uint32_t price, bool buy) noexcept {
-        if (auto* slot = dense_level(price, buy))
-            ensure_level(price, !buy, branch_tag | static_cast<std::uint32_t>(slot - dense_));
+    void mark(std::uint32_t price, bool buy) noexcept {
+        const auto tick = std::uint64_t{price} - dense_base_;
+        if (tick < dense_ticks_) {
+            const unsigned side = !buy;
+            if (!occupied_words_[side] || (buy ? tick > best_dense_[side] : tick < best_dense_[side]))
+                best_dense_[side] = static_cast<unsigned>(tick);
+            occupied_ticks_[side][tick / 64] |= std::uint64_t{1} << (tick % 64);
+            occupied_words_[side] |= 1U << (tick / 64);
+        }
     }
 
     const Level* find(std::uint32_t price, bool buy) const noexcept {
@@ -229,27 +234,50 @@ public:
     }
     void erase(std::uint32_t price, bool buy) noexcept {
         const unsigned side = !buy;
+        const auto tick = std::uint64_t{price} - dense_base_;
+        if (tick < dense_ticks_) {
+            auto& bits = occupied_ticks_[side][tick / 64];
+            bits &= ~(std::uint64_t{1} << (tick % 64));
+            if (!bits) occupied_words_[side] &= ~(1U << (tick / 64));
+            const auto words = occupied_words_[side];
+            if (words && tick == best_dense_[side]) {
+                const auto word = buy ? std::bit_width(words) - 1U : std::countr_zero(words);
+                const auto live = occupied_ticks_[side][word];
+                const auto bit = buy ? std::bit_width(live) - 1U : std::countr_zero(live);
+                best_dense_[side] = static_cast<unsigned>(word * 64 + bit);
+            }
+            return;
+        }
         const auto page = leaf(roots_[side], price >> page_bits);
         auto& p = pages_[page];
         const auto offset = price % page_size;
-        if (!(p.levels[offset] & branch_tag)) levels_.release(p.levels[offset]);
+        levels_.release(p.levels[offset]);
         p.levels[offset] = 0;
         p.occupied &= ~(1U << offset);
         if (!p.occupied) remove_page(side, page);
     }
 
     const Level* best(bool buy, std::uint32_t& price) const noexcept {
-        const auto page = best_[!buy];
-        if (!page) return nullptr;
-        const auto& p = pages_[page];
-        const auto offset = buy ? std::bit_width(p.occupied) - 1U : std::countr_zero(p.occupied);
-        price = (p.key << page_bits) | offset;
-        return &level(p.levels[offset]);
+        const unsigned side = !buy;
+        const auto words = occupied_words_[side];
+        if (const auto page = best_[side]) {
+            const auto& p = pages_[page];
+            const auto offset = buy ? std::bit_width(p.occupied) - 1U : std::countr_zero(p.occupied);
+            price = (p.key << page_bits) | offset;
+            // Every sparse tick lies strictly outside the contiguous dense band.
+            if (!words || (buy ? price >= dense_base_ : price < dense_base_))
+                return &levels_[p.levels[offset]];
+        }
+        if (!words) return nullptr;
+        const auto tick = best_dense_[side];
+        price = static_cast<std::uint32_t>(dense_base_ + tick);
+        return &dense_[tick * 2 + side];
     }
 
     template<class Visitor>
     void for_each(Visitor&& visit) const {
         Cursor bid(*this, 0), ask(*this, 1);
+        bool dense_pending = (occupied_words_[0] | occupied_words_[1]) != 0;
         while (bid.page || ask.page) {
             const auto key = std::min(bid.key(), ask.key());
             const auto* b = bid.key() == key ? &pages_[bid.page] : nullptr;
@@ -257,12 +285,38 @@ public:
             auto occupied = (b ? b->occupied : 0U) | (a ? a->occupied : 0U);
             while (occupied) {
                 const auto offset = std::countr_zero(occupied);
-                if (b && b->levels[offset]) visit(level(b->levels[offset]));
-                if (a && a->levels[offset]) visit(level(a->levels[offset]));
+                if (dense_pending && ((key << page_bits) | offset) >= dense_base_) {
+                    for_each_dense(visit);
+                    dense_pending = false;
+                }
+                if (b && b->levels[offset]) visit(levels_[b->levels[offset]]);
+                if (a && a->levels[offset]) visit(levels_[a->levels[offset]]);
                 occupied &= occupied - 1;
             }
             if (b) bid.advance();
             if (a) ask.advance();
+        }
+        if (dense_pending) for_each_dense(visit);
+    }
+
+private:
+    template<class Visitor>
+    void for_each_dense(Visitor& visit) const {
+        const Level* levels = dense_;
+        auto words = occupied_words_[0] | occupied_words_[1];
+        while (words) {
+            const auto word = std::countr_zero(words);
+            const auto bids = occupied_ticks_[0][word], asks = occupied_ticks_[1][word];
+            auto bits = bids | asks;
+            while (bits) {
+                const auto bit = std::countr_zero(bits);
+                const auto index = 2 * (64 * word + bit);
+                const auto mask = std::uint64_t{1} << bit;
+                if (bids & mask) visit(levels[index]);
+                if (asks & mask) visit(levels[index + 1]);
+                bits &= bits - 1;
+            }
+            words &= words - 1;
         }
     }
 };

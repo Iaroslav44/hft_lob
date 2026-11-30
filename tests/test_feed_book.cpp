@@ -191,9 +191,10 @@ void test_informational_extents() {
 }
 
 void test_quotes_bitmap_boundaries() {
-    FeedBook book(7, 0, 32);
-    constexpr std::array<std::uint32_t, 11> prices{0, 7, 8, 63, 64, 4095, 4096, 99999, 1'000'000,
-                                                    1'100'000, std::numeric_limits<std::uint32_t>::max()};
+    FeedBook book(7, 0, 512);
+    constexpr std::array<std::uint32_t, 15> prices{
+        0, 7, 8, 63, 64, 127, 128, 511, 512, 4095, 4096, 99999,
+        1'000'000, 1'100'000, std::numeric_limits<std::uint32_t>::max()};
     std::uint64_t id = 1;
     for (const auto price : prices) {
         CHECK(ingest(book, add(id++, price, std::numeric_limits<std::uint32_t>::max())) == IngestResult::Applied);
@@ -219,6 +220,20 @@ void test_quotes_bitmap_boundaries() {
     CHECK(ingest(clipped, add(2, maximum - 1, 1, false)) == IngestResult::Applied);
     CHECK(clipped.best_bid().price == maximum && clipped.best_ask().price == maximum - 1);
     unchanged(clipped, replace(1, 3, 0, 1), IngestResult::Invalid);
+
+    // The first order binds the dense band to [100,102]. Both sparse prices
+    // share the same directory page, on opposite sides of the dense band.
+    for (const bool buy : {true, false}) {
+        FeedBook split(7, 0, 3);
+        CHECK(ingest(split, add(1, 100, 1, buy)) == IngestResult::Applied);
+        CHECK(ingest(split, add(2, 103, 1, buy)) == IngestResult::Applied);
+        CHECK(ingest(split, add(3, 99, 1, buy)) == IngestResult::Applied);
+        const auto orders = split.export_orders();
+        CHECK(orders.size() == 3 && orders[0].price == 99 && orders[1].price == 100 && orders[2].price == 103);
+        CHECK((buy ? split.best_bid() : split.best_ask()).price == (buy ? 103 : 99));
+        CHECK(ingest(split, erase(buy ? 2 : 3)) == IngestResult::Applied);
+        CHECK((buy ? split.best_bid() : split.best_ask()).price == 100);
+    }
 }
 
 void test_sparse_page_split_and_recycle() {

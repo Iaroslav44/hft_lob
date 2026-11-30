@@ -72,7 +72,8 @@ public:
                 if (!s.session_bound || s.ended || s.next_sequence != next_ ||
                     (session_ && *session_ != s.session) || s.locate != config.locate ||
                     s.base_price != config.base_price || s.capacity != config.capacity ||
-                    !books->staged.import_orders(s.orders) || !books->visible.import_orders(s.orders))
+                    s.orders.size() > config.capacity || !books->staged.load_initial_orders(s.orders) ||
+                    !books->visible.load_initial_orders(s.orders))
                     throw std::invalid_argument("Incompatible channel checkpoint");
                 session_ = s.session;
             }
@@ -226,7 +227,8 @@ private:
     // Called only with an extent-checked Mold packet.
     void observe(const Packet& p) {
         if (failed_) throw std::runtime_error("Channel requires a fresh checkpoint");
-        if (session_ && p.session != *session_) fail("MoldUDP64 session changed");
+        const bool bind_session = !session_;
+        if (!bind_session && p.session != *session_) fail("MoldUDP64 session changed");
         const bool end = p.count == nexus::replay::kEndSessionCount;
         if (ended_ && !(end && p.first == next_)) fail("Packet after end of session");
         if (end) {
@@ -237,7 +239,7 @@ private:
         const auto boundary = end ? p.first : p.first + p.count;
         if (terminal_ && boundary > *terminal_) fail("Packet extends beyond end of session");
         required_ = std::max(required_, boundary);
-        session_ = p.session;
+        if (bind_session) session_ = p.session;
     }
     ChannelResult consume_packet(const Packet& p) {
         if (failed_) throw std::runtime_error("Channel requires a fresh checkpoint");
