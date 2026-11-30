@@ -450,9 +450,8 @@ void test_order_book_fifo_and_recycling() {
 
 void test_order_book_boundaries() {
     auto book = std::make_unique<OrderBook>(500000, 2);
-    constexpr auto outside = std::uint32_t{500000} + static_cast<std::uint32_t>(MAX_PRICE_LEVELS);
+    constexpr std::uint32_t distant = 2'000'000'000;
     CHECK(book->add_order(1, 499999, 1, true) == 0);
-    CHECK(book->add_order(2, outside, 1, true) == 0);
     CHECK(book->add_order(3, 500000, 0, true) == 0);
     CHECK(book->size() == 0);
     CHECK(book->get_order(0) == nullptr);
@@ -460,14 +459,14 @@ void test_order_book_boundaries() {
     CHECK(book->get_order(std::numeric_limits<std::uint32_t>::max()) == nullptr);
     CHECK(!book->remove_order(0) && !book->remove_order(3));
     CHECK(!book->execute_order(0, 1) && !book->execute_order(3, 1));
-    CHECK(book->head(499999, true) == 0 && book->tail(outside, false) == 0);
+    CHECK(book->head(499999, true) == 0 && book->tail(distant, false) == 0);
 
     const auto lowest = book->add_order(0, 500000, 1, true);
-    const auto highest = book->add_order(5, outside - 1, 1, false);
+    const auto highest = book->add_order(5, distant, 1, false);
     CHECK(lowest != 0 && highest != 0 && lowest != highest);
     CHECK(book->get_order(lowest)->id == 0);
     check_level(*book, 500000, true, std::array{lowest});
-    check_level(*book, outside - 1, false, std::array{highest});
+    check_level(*book, distant, false, std::array{highest});
     CHECK(book->add_order(6, 500001, 1, false) == 0);
     CHECK(book->size() == 2);
 
@@ -477,7 +476,7 @@ void test_order_book_boundaries() {
     CHECK(empty->get_order(1) == nullptr);
 
     constexpr auto max_price = std::numeric_limits<std::uint32_t>::max();
-    constexpr auto base = max_price - static_cast<std::uint32_t>(MAX_PRICE_LEVELS) + 1;
+    constexpr auto base = max_price - 1;
     auto upper = std::make_unique<OrderBook>(base, 1);
     const auto upper_index = upper->add_order(1, max_price, 1, false);
     CHECK(upper_index != 0);

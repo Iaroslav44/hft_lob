@@ -1,6 +1,6 @@
 # HFT Market Data Pipeline
 
-A C++20 market data project with an ITCH order book, MoldUDP64 file replay and an FPGA Add Order ingress. The two-thread benchmark measures a separate synthetic Add Order workload. On Windows, build and run inside WSL Linux.
+A C++20 market data project with ITCH order books, capture replay, redundant UDP feeds and an FPGA decoder for the displayed order lifecycle. The two-thread benchmark measures a separate synthetic Add Order workload. On Windows, build and run inside WSL Linux.
 
 ## Repository layout
 
@@ -50,6 +50,26 @@ Use `--event-quotes` to see the bid and ask after each applied lifecycle event.
 The last quote has a bid at 9999 for 30 shares and an ask at 10003 for 7.
 The recovered snapshot must match the uninterrupted snapshot byte for byte.
 See [file format, checkpoints and recovery](docs/REPLAY.md) for replaying from a saved snapshot.
+
+### Measure a feed or compare ingress implementations
+
+| Entry point | What it measures or verifies |
+|---|---|
+| [`hft_capture_bench`](docs/CAPTURE_BENCH.md) | Replay Ethernet PCAP and measure latency at the changed-quote callback, queue drops and the slowest frame |
+| [`hft_live`](docs/LIVE.md) | Receive two UDP lines, publish changed quotes, track freshness and recover missing ranges over unicast |
+| [`hft_wire_probe`](docs/WIRE_PROBE.md) | Match the triggering A/B datagram's RX timestamp to the TX timestamp of the resulting quote reply |
+| [`udp_bursts.py`](benchmarks/udp_bursts.py) | Compare UDP batch sizes 1, 8 and 32 on loopback using quiet-line send-to-callback latency during bursts |
+| [Streaming and redundant FPGA ingress](docs/STREAMING_INGRESS.md) | Compare cycle latency with legacy ingress and exercise late frame errors, overlaps and output backpressure |
+
+To measure how long an update on line B waits while line A delivers 32 duplicates
+per burst, run the following on Linux. The sender and publication callback use
+the same monotonic clock. Each run checks the quote and cursor for every update.
+
+```sh
+python3 benchmarks/udp_bursts.py --program ./build/hft_live --samples 2000 --burst 32 --repeats 3
+```
+
+### Configure the synthetic benchmark
 
 The first two arguments select the producer and consumer CPUs. Both default to -1, which disables pinning. Select available CPUs explicitly for reproducible measurements; the process CPU mask is listed under `Cpus_allowed_list` in `/proc/self/status`. Invalid CPU arguments, CPUs outside the process mask and affinity failures produce a non-zero exit status.
 
@@ -101,7 +121,7 @@ Fault injection into the second `pthread_create` call with `EAGAIN` and CPU affi
 ## Hot-path contracts
 
 - Queue storage, the order pool and price levels are allocated before processing starts. Queue and book operations allocate no memory, make no system calls and acquire no locks.
-- `alloc_prefaulted` checks size overflow, aligns allocations to 2 MiB, requests transparent huge pages and writes to every page. A compiler barrier preserves prefaulting under LTO. THP remains an operating-system hint; memory is not locked with `mlock`. Avoiding later page faults requires separate OS configuration and validation on the target host.
+- Storage is prefaulted before use. Large allocations can request transparent huge pages. Small book pools use cache-line alignment. A compiler barrier preserves prefaulting under LTO.
 - Producer and consumer state are separated by at least 128 bytes. Normalised messages and order nodes have 32-byte size and alignment.
 - The queue has exactly one producer and one consumer. Thread-owned counters use relaxed operations; publication and slot reclamation use release/acquire ordering. Capacity is a power of two and every slot is usable.
 - `push`, `pop`, `try_emplace` and `try_produce_batch` do not wait for the other thread. The caller chooses whether to retry. `consume_all` takes a fresh snapshot of the published tail and processes that snapshot with one acquire/release pair.
@@ -130,7 +150,7 @@ The parser validates the pointer, available length, message type A, side B/S and
 
 ## Order-book scope
 
-`OrderBook(base_price, capacity)` stores one instrument. Its price window is [base_price, base_price + 100000), capped by the representable `uint32_t` range. The default base is zero and default capacity is 999999 orders. The benchmark uses base 500000 and prices 500000 through 500255. Widening the price to unsigned 64 bits before subtracting the base checks both ends of the window with one comparison, including bases near UINT32_MAX.
+`OrderBook(base_price, capacity)` stores one instrument. The default floor is zero. Every unsigned 32-bit price at or above the configured floor is representable. Occupied price levels use bounded preallocated storage sized by order capacity. The default slot-based book holds up to 999999 orders. Feed subscriptions select their own capacity at startup.
 
 `add_order` returns a pool slot. Zero indicates an invalid price, zero quantity or exhausted capacity; rejection leaves the book unchanged. An exchange order ID may be zero and is distinct from the pool slot.
 
@@ -151,12 +171,13 @@ admission, and emits canonical 32-byte ITCH Add Order records. It supports
 backpressure and requires an external MAC/UDP/DMA shell. A single packet buffer
 and serialized replay bound storage but do not provide a line-rate guarantee.
 
-With `HFT_FPGA_TESTS=ON`, CTest drives the RTL and the C++ decoder with the
-same capture. It compares normalized Add Orders and packet completions, then
-applies the simulated DMA output to a second `FeedBook` and compares quotes
-and final FIFO state. Run `ctest --test-dir build-fpga -R hft_fpga_capture_comparison -V`
-to exercise this path alone. The FPGA book profile covers type A plus skipped
-administrative messages. See [packet completion and host ownership](docs/FPGA_COMPLETION.md).
+The streaming and A/B tops also support version 2 of the event format for
+`A/F/E/C/X/D/U`. Version 1 retains the 32-byte Add Order record. With
+`HFT_FPGA_TESTS=ON`, the lifecycle comparisons feed RTL output to a host book
+and compare its cursor, BBO and FIFO with direct ITCH replay at each packet
+completion. Run `ctest --test-dir build-fpga -R lifecycle -V` for the two
+version 2 comparisons. See [packet completion and host ownership](docs/FPGA_COMPLETION.md)
+and [streaming ingress](docs/STREAMING_INGRESS.md).
 
 The `nexus_tcp_ip_stack` HLS top connects Ethernet frame admission, ARP, IPv4,
 ICMP Echo, the ETH TCP engine and an internal 64-session table. It exposes real
@@ -190,12 +211,13 @@ python3 tests/rtl/run_tests.py --build-dir build-fpga-synthesis --synth
 Simulation requires Python 3, Icarus Verilog and vvp; optional generic synthesis
 requires Yosys. The runner supports installed tools and the local `.tools/`
 directory, logs source hashes, and fails if required tools or simulation success
-markers are missing. On 11 October 2026, the integrated GCC Release/LTO suite
-passed 30/30 tests; both RTL benches and generic synthesis of all eight modules
-passed in the pre-integration revision. This does not establish Vivado timing
-closure or board-level correctness. New optional cocotb regressions and formal
-prove/cover harnesses are documented in
-[docs/FPGA_VERIFICATION.md](docs/FPGA_VERIFICATION.md); they have not been run.
+markers are missing. The streaming comparisons check every published lifecycle
+record and reconstruct the FIFO books at each packet boundary. The synthesis
+runner checks both event formats on the single- and dual-line tops. See
+[streaming ingress](docs/STREAMING_INGRESS.md) for the cycle measurements and
+[FPGA verification](docs/FPGA_VERIFICATION.md) for the optional cocotb and
+formal harnesses. Routed timing and physical I/O latency require separate
+measurements.
 
 `HFT_FPGA_TOOLING=ON` exposes explicit `fpga_sources`, `fpga_tcp_ip`, `fpga_cocotb`
 and `fpga_formal` targets. These targets do not run during the default build and do not

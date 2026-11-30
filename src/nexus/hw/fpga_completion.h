@@ -74,7 +74,7 @@ public:
     [[nodiscard]] std::uint64_t next_sequence() const noexcept { return next_; }
 
     // Validate the entire completed batch before changing the book. observed_records
-    // counts complete 32-byte payloads, including zero for non-A packets/heartbeats.
+    // counts whole event records, including zero for skipped messages or heartbeats.
     [[nodiscard]] bool validate(const FpgaPacketCompletion& completion,
                                 std::size_t observed_records) const noexcept {
         return ready_ && valid_fpga_completion(completion) && completion.session == session_ &&

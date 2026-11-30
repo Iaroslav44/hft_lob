@@ -25,10 +25,32 @@ def packet(first, *messages):
     return struct.pack(">I", len(body)) + body
 
 
+def write_pcap(path, packets):
+    # Classic nanosecond PCAP. The middle pair shares a timestamp to model a burst.
+    times = (0, 50_000, 50_000, 200_000)
+    ethernet = bytes.fromhex("01005e000005 020000000001 0800")
+    with path.open("wb") as output:
+        output.write(struct.pack("<IHHIIII", 0xa1b23c4d, 2, 4, 0, 0, 65535, 1))
+        for identifier, (record, ns) in enumerate(zip(packets, times)):
+            payload = record[4:]
+            udp = struct.pack(">HHHH", 18001, 18000, 8 + len(payload), 0)
+            ip = bytearray(struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(udp) + len(payload),
+                                       identifier, 0x4000, 64, 17, 0,
+                                       bytes((192, 0, 2, 1)), bytes((239, 0, 0, 5))))
+            total = sum(struct.unpack(">10H", ip))
+            while total >> 16:
+                total = (total & 0xffff) + (total >> 16)
+            struct.pack_into(">H", ip, 10, total ^ 0xffff)
+            frame = ethernet + ip + udp + payload
+            output.write(struct.pack("<IIII", 0, ns, len(frame), len(frame)) + frame)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    directory = parser.parse_args().directory
+    parser.add_argument("--pcap", action="store_true", help="also write the complete session as Ethernet PCAP")
+    args = parser.parse_args()
+    directory = args.directory
     directory.mkdir(parents=True, exist_ok=True)
     first = packet(1, add(1, 101, b"B", 10, 10000), add(2, 102, b"B", 15, 10000),
                    add(3, 103, b"B", 30, 9999), add(4, 201, b"S", 40, 10001, b"TEST"))
@@ -48,6 +70,8 @@ def main():
     }
     for name, capture in captures.items():
         (directory / (name + ".mold")).write_bytes(capture)
+    if args.pcap:
+        write_pcap(directory / "full.pcap", (first, missing, following, last))
 
 
 if __name__ == "__main__":

@@ -97,6 +97,15 @@ target_compile_definitions(hft_pipeline PRIVATE HFT_QUEUE_CAPACITY=${HFT_QUEUE_C
 add_executable(hft_replay src/replay_main.cpp)
 target_link_libraries(hft_replay PRIVATE hft_core)
 
+add_executable(hft_capture_bench src/capture_bench_main.cpp)
+target_link_libraries(hft_capture_bench PRIVATE hft_core)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(hft_live src/live_main.cpp)
+  target_link_libraries(hft_live PRIVATE hft_core)
+  add_executable(hft_wire_probe src/wire_probe_main.cpp)
+  target_link_libraries(hft_wire_probe PRIVATE hft_core)
+endif()
+
 add_executable(hft_tests tests/test_main.cpp)
 target_link_libraries(hft_tests PRIVATE hft_core)
 
@@ -125,7 +134,7 @@ add_executable(stress_test_ubsan tests/stress_test.cpp)
 target_link_libraries(stress_test_ubsan PRIVATE hft_core_ubsan)
 
 # Boundary regressions exercise the same source under each existing runtime.
-set(hft_boundary_components disruptor cxl flat_order_map vwap feed_book fpga_completion fpga_book_source)
+set(hft_boundary_components disruptor cxl flat_order_map vwap feed_book fpga_completion fpga_book_source channel_books)
 foreach(component IN LISTS hft_boundary_components)
   add_executable(hft_${component}_tests tests/test_${component}.cpp)
   target_link_libraries(hft_${component}_tests PRIVATE hft_core)
@@ -153,6 +162,24 @@ if(BUILD_TESTING)
   add_test(NAME hft_replay_tests COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_replay.py" --program "$<TARGET_FILE:hft_replay>")
   set_tests_properties(hft_replay_tests PROPERTIES TIMEOUT 120)
+  if(TARGET hft_live)
+    set(hft_capture_live_args --live "$<TARGET_FILE:hft_live>")
+  endif()
+  add_test(NAME hft_capture_bench_tests COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_capture_bench.py" --program "$<TARGET_FILE:hft_capture_bench>" ${hft_capture_live_args})
+  set_tests_properties(hft_capture_bench_tests PROPERTIES TIMEOUT 60)
+  if(TARGET hft_live)
+    add_test(NAME hft_udp_live_tests COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_udp_live.py" --program "$<TARGET_FILE:hft_live>")
+    set_tests_properties(hft_udp_live_tests PROPERTIES TIMEOUT 45)
+    add_test(NAME hft_udp_burst_publications COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/udp_bursts.py" --program "$<TARGET_FILE:hft_live>"
+      --samples 32 --burst 16)
+    set_tests_properties(hft_udp_burst_publications PROPERTIES TIMEOUT 45)
+    add_test(NAME hft_wire_probe_loopback COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wire_probe.py" --program "$<TARGET_FILE:hft_wire_probe>")
+    set_tests_properties(hft_wire_probe_loopback PROPERTIES TIMEOUT 30)
+  endif()
   if(HFT_FPGA_TESTS)
     add_test(NAME hft_fpga_host_tests COMMAND hft_fpga_host_tests)
     add_test(NAME hft_fpga_event_tests COMMAND hft_fpga_event_tests)
@@ -162,6 +189,23 @@ if(BUILD_TESTING)
       --check-boundaries
       --build-dir "${CMAKE_CURRENT_BINARY_DIR}/rtl-capture")
     set_tests_properties(hft_fpga_capture_comparison PROPERTIES TIMEOUT 120)
+    add_test(NAME hft_fpga_streaming_comparison COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/rtl/compare_capture.py"
+      --reference "$<TARGET_FILE:hft_fpga_reference>" --streaming --check-boundaries
+      --build-dir "${CMAKE_CURRENT_BINARY_DIR}/rtl-streaming-capture")
+    set_tests_properties(hft_fpga_streaming_comparison PROPERTIES TIMEOUT 120)
+    add_test(NAME hft_fpga_redundant_comparison COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/rtl/compare_capture.py"
+      --reference "$<TARGET_FILE:hft_fpga_reference>" --redundant --check-boundaries
+      --build-dir "${CMAKE_CURRENT_BINARY_DIR}/rtl-redundant-capture")
+    set_tests_properties(hft_fpga_redundant_comparison PROPERTIES TIMEOUT 120)
+    foreach(ingress IN ITEMS streaming redundant)
+      add_test(NAME hft_fpga_${ingress}_lifecycle COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/rtl/compare_capture.py"
+        --reference "$<TARGET_FILE:hft_fpga_reference>" --${ingress} --lifecycle --check-boundaries
+        --build-dir "${CMAKE_CURRENT_BINARY_DIR}/rtl-${ingress}-lifecycle")
+      set_tests_properties(hft_fpga_${ingress}_lifecycle PROPERTIES TIMEOUT 120)
+    endforeach()
     add_test(NAME hft_rtl_tests COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/rtl/run_tests.py"
       --build-dir "${CMAKE_CURRENT_BINARY_DIR}/rtl")

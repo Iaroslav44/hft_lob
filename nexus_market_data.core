@@ -1,6 +1,12 @@
 CAPI=2:
 name: nexus:hft:market_data:0.1.0
-description: Committed MoldUDP64 ingress and ITCH Add Order normalization
+description: Committed MoldUDP64 ingress with selectable ITCH lifecycle event format
+parameters:
+  EVENT_VERSION:
+    datatype: int
+    paramtype: vlogparam
+    default: 1
+    description: Select 32-byte Add Order (1) or 40-byte ITCH lifecycle events (2)
 filesets:
   rtl:
     file_type: systemVerilogSource
@@ -9,6 +15,8 @@ filesets:
       - src/nexus/fpga/market_data/itch_a_normalizer.sv
       - src/nexus/fpga/mold_session_gate.sv
       - src/nexus/fpga/nexus_mold_ingress.sv
+      - src/nexus/fpga/nexus_streaming_mold_ingress.sv
+      - src/nexus/fpga/nexus_ab_mold_ingress.sv
 targets:
   default:
     filesets: [rtl]
@@ -16,3 +24,19 @@ targets:
   completion:
     filesets: [rtl]
     toplevel: nexus_mold_ingress_with_completion
+  streaming:
+    filesets: [rtl]
+    toplevel: nexus_streaming_mold_ingress
+    parameters: [EVENT_VERSION]
+  redundant:
+    filesets: [rtl]
+    toplevel: nexus_ab_mold_ingress
+    parameters: [EVENT_VERSION]
+  lifecycle:
+    filesets: [rtl]
+    toplevel: nexus_streaming_mold_ingress
+    parameters: [EVENT_VERSION=2]
+  redundant_lifecycle:
+    filesets: [rtl]
+    toplevel: nexus_ab_mold_ingress
+    parameters: [EVENT_VERSION=2]

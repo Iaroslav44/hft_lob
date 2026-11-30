@@ -145,15 +145,14 @@ void test_rejections_and_full_replace() {
     unchanged(book, replace(1, 2, 105, 5), IngestResult::Invalid);
     unchanged(book, replace(1, 1, 105, 5), IngestResult::Invalid);
     unchanged(book, replace(1, 3, 99, 5), IngestResult::Invalid);
-    unchanged(book, replace(1, 3, 100100, 5), IngestResult::Invalid);
     unchanged(book, replace(1, 3, 105, 0), IngestResult::Invalid);
     unchanged(book, replace(999, 3, 105, 5), IngestResult::Invalid);
     unchanged(book, add(1, 101, 1, true, 'A', 8), IngestResult::Skipped);
     unchanged(book, erase(1, 8), IngestResult::Skipped);
     unchanged(book, header('S', 12, 0), IngestResult::Skipped);
-    CHECK(ingest(book, replace(1, 3, 105, 5)) == IngestResult::Applied);
+    CHECK(ingest(book, replace(1, 3, 100100, 5)) == IngestResult::Applied);
     CHECK(book.size() == 2 && !book.contains_id(1) && book.contains_id(3));
-    CHECK(book.best_bid().price == 105 && book.best_bid().qty == 5);
+    CHECK(book.best_bid().price == 100100 && book.best_bid().qty == 5);
 
     auto wire = add(4, 100, 1);
     wire[19] = '?';
@@ -193,13 +192,14 @@ void test_informational_extents() {
 
 void test_quotes_bitmap_boundaries() {
     FeedBook book(7, 0, 32);
-    constexpr std::array<std::uint32_t, 7> prices{0, 63, 64, 4095, 4096, 98304, 99999};
+    constexpr std::array<std::uint32_t, 11> prices{0, 7, 8, 63, 64, 4095, 4096, 99999, 1'000'000,
+                                                    1'100'000, std::numeric_limits<std::uint32_t>::max()};
     std::uint64_t id = 1;
     for (const auto price : prices) {
         CHECK(ingest(book, add(id++, price, std::numeric_limits<std::uint32_t>::max())) == IngestResult::Applied);
         CHECK(ingest(book, add(id++, price, 2, false)) == IngestResult::Applied);
     }
-    CHECK(ingest(book, add(id++, 99999, std::numeric_limits<std::uint32_t>::max())) == IngestResult::Applied);
+    CHECK(ingest(book, add(id++, prices.back(), std::numeric_limits<std::uint32_t>::max())) == IngestResult::Applied);
     CHECK(book.best_bid().qty == std::uint64_t{2} * std::numeric_limits<std::uint32_t>::max());
     CHECK(ingest(book, erase(id - 1)) == IngestResult::Applied);
     for (std::size_t i = prices.size(); i != 0; --i) {
@@ -219,6 +219,26 @@ void test_quotes_bitmap_boundaries() {
     CHECK(ingest(clipped, add(2, maximum - 1, 1, false)) == IngestResult::Applied);
     CHECK(clipped.best_bid().price == maximum && clipped.best_ask().price == maximum - 1);
     unchanged(clipped, replace(1, 3, 0, 1), IngestResult::Invalid);
+}
+
+void test_sparse_page_split_and_recycle() {
+    // Every successive key differs at a higher bit. Reverse traversal uses
+    // all 29 page-key bits with this shape, including the UINT32 high bit.
+    FeedBook book(7, 0, 30);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        const bool buy = pass == 0;
+        CHECK(ingest(book, add(0, 0, 2, buy)) == IngestResult::Applied);
+        for (unsigned bit = 3; bit < 32; ++bit)
+            CHECK(ingest(book, add(bit, 1U << bit, 1, buy)) == IngestResult::Applied);
+        CHECK(book.size() == book.capacity());
+        const auto snapshot = book.export_orders();
+        CHECK(snapshot.size() == 30 && snapshot.front().price == 0);
+        for (unsigned bit = 3; bit < 32; ++bit) CHECK(snapshot[bit - 2].price == (1U << bit));
+        for (unsigned bit = 3; bit < 32; ++bit) CHECK(ingest(book, erase(bit)) == IngestResult::Applied);
+        const auto last = buy ? book.best_bid() : book.best_ask();
+        CHECK(last.valid && last.price == 0 && last.qty == 2);
+        CHECK(ingest(book, erase(0)) == IngestResult::Applied);
+    }
 }
 
 void test_snapshot_and_dma_add() {
@@ -292,7 +312,7 @@ void test_reference_model() {
     for (unsigned step = 0; step < 6000; ++step) {
         const auto random = random_next(state);
         const auto id = random % 64;
-        const auto price = static_cast<std::uint32_t>(100 + ((random >> 8) % 12));
+        const auto price = static_cast<std::uint32_t>(100 + ((random >> 8) % 12) * ((random >> 48) % 2 ? 100000U : 1U));
         const auto qty = static_cast<std::uint32_t>(1 + ((random >> 16) % 40));
         const auto operation = (random >> 24) % 4;
         const auto found = model.find(id);
@@ -364,6 +384,7 @@ int main() {
     test_rejections_and_full_replace();
     test_informational_extents();
     test_quotes_bitmap_boundaries();
+    test_sparse_page_split_and_recycle();
     test_snapshot_and_dma_add();
     test_reference_model();
     std::puts("FeedBook lifecycle and model checks passed");

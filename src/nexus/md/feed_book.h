@@ -69,6 +69,12 @@ public:
         const auto parsed = parse_itch_order_event(data, bytes, event);
         if (parsed == ItchParseResult::Invalid) return IngestResult::Invalid;
         if (parsed == ItchParseResult::Skipped) return IngestResult::Skipped;
+        return apply_parsed(event);
+    }
+
+private:
+    friend class ChannelBooks;
+    [[nodiscard]] IngestResult apply_parsed(const ItchOrderEvent& event) noexcept {
         if (event.locate != locate_) return IngestResult::Skipped;
 
         if (event.type == 'A' || event.type == 'F') {
@@ -104,6 +110,7 @@ public:
         return IngestResult::Applied;
     }
 
+public:
     // Checkpoints allocate outside ingestion. Canonical order is ascending price,
     // bids before asks at equal prices, followed by each level's FIFO order.
     [[nodiscard]] std::vector<RestingOrder> export_orders() const {
@@ -140,7 +147,7 @@ public:
 
 private:
     [[nodiscard]] bool valid_price(std::uint32_t price) const noexcept {
-        return static_cast<std::uint64_t>(price) - base_price() < MAX_PRICE_LEVELS;
+        return price >= base_price();
     }
 
     [[nodiscard]] IngestResult add(const MdAddOrder& message, bool attributed,

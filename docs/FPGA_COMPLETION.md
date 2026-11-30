@@ -6,6 +6,8 @@ messages, administrative messages and packets that emitted no Add Order. This
 closes the distinction between sequence admission and consumption of output
 records. It does not supply a PCIe/DMA engine, board driver or snapshot service.
 
+The single-port and A/B streaming alternatives also support five-beat lifecycle records for A/F/E/C/X/D/U. Select the v2 FPGA and host pair described in [Streaming ingress](STREAMING_INGRESS.md).
+
 ## Selecting the interface
 
 The original `nexus_mold_ingress` module retains its exact original ports and

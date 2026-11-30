@@ -191,12 +191,20 @@ def main():
         def quote(path):
             return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"') + '"'
         read_sources = " ".join(quote(path) for path in sources)
-        for module in modules:
+        # The bundled WebAssembly runtime can exit successfully at the external
+        # ABC pass. Use Yosys's own generic mapping there and require a marker
+        # after the final structural check for every toolchain.
+        mapping = "-noabc " if yosys.name == "yowasp-yosys" else ""
+        tops = [(module, module, "") for module in modules]
+        for module in ("nexus_streaming_mold_ingress", "nexus_ab_mold_ingress"):
+            tops.append((module, f"{module}.v2", f"chparam -set EVENT_VERSION 2 {module}; "))
+        for module, profile, parameters in tops:
+            marker = f"RTL_SYNTH_PASS: {profile}"
             script = (
-                f"read_verilog -sv {read_sources}; hierarchy -check -top {module}; "
-                f"synth -top {module}; check -assert; stat"
+                f"read_verilog -sv {read_sources}; {parameters}hierarchy -check -top {module}; "
+                f"synth {mapping}; check -assert; stat; log {marker}"
             )
-            check(f"synthesise {module}", [yosys, "-p", script], f"{module}.synth.log")
+            check(f"synthesise {profile}", [yosys, "-p", script], f"{profile}.synth.log", marker)
 
     changed = [
         str(path) for path in tracked_sources

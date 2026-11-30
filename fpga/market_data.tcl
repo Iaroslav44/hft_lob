@@ -9,6 +9,8 @@ foreach nexus_source {
     market_data/itch_a_normalizer.sv
     mold_session_gate.sv
     nexus_mold_ingress.sv
+    nexus_streaming_mold_ingress.sv
+    nexus_ab_mold_ingress.sv
 } {
     read_verilog -sv [file join $nexus_rtl_root $nexus_source]
 }

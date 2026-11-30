@@ -89,17 +89,18 @@ HFT_ALWAYS_INLINE void store_be48(char* p, std::uint64_t v) noexcept {
 
 inline constexpr std::size_t kHugePage = std::size_t{2} << 20;
 
-// Startup allocation: 2 MiB alignment, a THP hint, and writes to every page.
-// THP remains advisory; these pages are not locked into physical memory.
+// Startup allocation. Large buffers use huge-page alignment and a THP hint;
+// small per-instrument books can select cache-line alignment at compile time.
+template<std::size_t Alignment = kHugePage>
 [[nodiscard]] inline void* alloc_prefaulted(std::size_t bytes) {
-    if (bytes == 0 || bytes > std::numeric_limits<std::size_t>::max() - (kHugePage - 1)) {
+    static_assert(Alignment >= alignof(void*) && (Alignment & (Alignment - 1)) == 0);
+    if (bytes == 0 || bytes > std::numeric_limits<std::size_t>::max() - (Alignment - 1))
         throw std::bad_alloc();
-    }
-    bytes = (bytes + kHugePage - 1) & ~(kHugePage - 1);
-    void* p = std::aligned_alloc(kHugePage, bytes);
+    bytes = (bytes + Alignment - 1) & ~(Alignment - 1);
+    void* p = std::aligned_alloc(Alignment, bytes);
     if (p == nullptr) throw std::bad_alloc();
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    (void)::madvise(p, bytes, MADV_HUGEPAGE);
+    if constexpr (Alignment >= kHugePage) (void)::madvise(p, bytes, MADV_HUGEPAGE);
 #endif
     std::memset(p, 0, bytes);
     // Keep the prefaulting writes observable to the compiler, including under LTO.

@@ -92,6 +92,18 @@ class ReplayTests(unittest.TestCase):
         self.assertFalse(rows[0]["valid"])
         self.assertTrue(rows[-1]["valid"] and rows[-1]["session_bound"])
 
+    def test_sparse_prices_and_snapshot_resume(self):
+        # Two bids separated by $10 and two orders at the distant level.
+        high, low = 1_100_000, 1_000_000
+        initial = capture(packet(1, add(1, 5, high), add(2, 7, low), add(3, 9, low)))
+        before, after = self.root / "before.snap", self.root / "after.snap"
+        rows, _ = self.run_replay(initial, "--snapshot-out", before)
+        self.assertEqual(rows[-1]["bid"], {"price": high, "quantity": 5})
+        rows, _ = self.run_replay(capture(packet(4, delete(1))), "--snapshot-in", before,
+                                  "--snapshot-out", after)
+        self.assertEqual(rows[-1]["bid"], {"price": low, "quantity": 16})
+        self.assertEqual([r[0] for r in snapshot_orders(after.read_bytes())], [2, 3])
+
     def test_lifecycle_and_snapshot_resume(self):
         messages = [add(1), add(2, 6), add(3, 9, 105, False), add(4, 4, 99, attributed=True),
                     execute(1, 3), execute(3, 2, True), cancel(2, 2), replace(4, 44, 5, 102),

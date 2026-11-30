@@ -37,7 +37,6 @@ inline constexpr std::array<std::uint8_t, 8> magic{'N', 'X', 'S', 'B', 'O', 'O',
 inline constexpr std::size_t header_size = 48;
 inline constexpr std::size_t record_size = 24;
 inline constexpr std::uint32_t maximum_capacity = static_cast<std::uint32_t>(hft::MAX_ORDERS - 1);
-inline constexpr std::uint64_t maximum_price_levels = hft::MAX_PRICE_LEVELS;
 
 inline void append(std::vector<std::uint8_t>& out, std::uint64_t value, unsigned bytes) {
     for (unsigned i = bytes; i != 0; --i)
@@ -77,7 +76,7 @@ inline void validate(const Snapshot& state) {
     std::uint32_t previous_price = 0;
     for (const auto& order : state.orders) {
         if (order.is_buy > 1 || order.attributed > 1 || order.qty == 0 ||
-            static_cast<std::uint64_t>(order.price) - state.base_price >= maximum_price_levels)
+            order.price < state.base_price)
             throw std::runtime_error("Snapshot order is outside the book domain");
         if (!ids.insert(order.order_id).second)
             throw std::runtime_error("Snapshot contains a duplicate order ID");

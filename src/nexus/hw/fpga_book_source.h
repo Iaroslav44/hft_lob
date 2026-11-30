@@ -7,7 +7,7 @@
 
 #include "nexus/hw/fpga_completion.h"
 #include "nexus/hw/fpga_event.h"
-#include "nexus/md/feed_book.h"
+#include "nexus/md/channel_books.h"
 
 namespace nexus::hw {
 
@@ -52,8 +52,7 @@ public:
                                        kFpgaAddOrderBytes, order))
                 return reject();
             if (order.locate != book_.locate()) continue;
-            if (std::uint64_t{order.price} - book_.base_price() >= hft::MAX_PRICE_LEVELS ||
-                book_.contains_id(order.order_id))
+            if (order.price < book_.base_price() || book_.contains_id(order.order_id))
                 return reject();
             decoded_[selected] = order;
             ids_[selected++] = order.order_id;
@@ -80,6 +79,75 @@ private:
     FpgaCompletionTracker tracker_;
     std::vector<hft::MdAddOrder> decoded_;
     std::vector<std::uint64_t> ids_;
+};
+
+// A single consumer owns this queue and the channel. After a rejected packet,
+// restore every subscribed book at the same checkpoint and open a fresh queue.
+class FpgaLifecycleChannelSource {
+public:
+    FpgaLifecycleChannelSource(hft::ChannelBooks& channel, const FpgaSession& session,
+                               std::size_t max_records)
+        : channel_(channel), events_(max_records) {
+        tracker_.arm(session, channel.next_sequence());
+        channel_.set_fpga_fresh(false);
+    }
+    FpgaLifecycleChannelSource(const FpgaLifecycleChannelSource&) = delete;
+    FpgaLifecycleChannelSource& operator=(const FpgaLifecycleChannelSource&) = delete;
+
+    [[nodiscard]] bool ready() const noexcept { return tracker_.ready(); }
+    [[nodiscard]] std::uint64_t next_sequence() const noexcept { return channel_.next_sequence(); }
+
+    // A terminal device, DMA or session fault requires a fresh checkpoint.
+    void invalidate() noexcept {
+        tracker_.reset();
+        channel_.invalidate();
+    }
+
+    // The driver delivers same-generation status in order with DMA completions.
+    // A held channel can continue committing coherent prefixes without publishing BBO.
+    [[nodiscard]] bool set_caught_up(std::uint64_t observed_next_sequence, bool caught_up) noexcept {
+        if (!tracker_.ready() || observed_next_sequence != tracker_.next_sequence()) return reject();
+        channel_.set_fpga_fresh(caught_up);
+        return true;
+    }
+
+    [[nodiscard]] bool consume(std::span<const std::uint8_t> completion,
+                               std::span<const std::uint8_t> records,
+                               bool caught_up_at_completion) noexcept {
+        FpgaPacketCompletion descriptor{};
+        const auto count = records.size() / kFpgaLifecycleBytes;
+        if (records.size() % kFpgaLifecycleBytes || count > events_.size() ||
+            !decode_fpga_packet_completion(completion.data(), completion.size(), descriptor) ||
+            !tracker_.validate(descriptor, count))
+            return reject();
+
+        std::uint16_t previous{};
+        for (std::size_t i = 0; i < count; ++i) {
+            FpgaLifecycleEvent decoded{};
+            if (!decode_fpga_lifecycle(records.data() + i * kFpgaLifecycleBytes, kFpgaLifecycleBytes, decoded) ||
+                decoded.message_offset >= descriptor.message_count || (i && decoded.message_offset <= previous))
+                return reject();
+            previous = decoded.message_offset;
+            events_[i] = decoded.order;
+        }
+        channel_.set_fpga_fresh(false);
+        if (!channel_.commit_normalized(descriptor.session, descriptor.first_sequence,
+                                        descriptor.message_count, std::span(events_).first(count)))
+            return reject();
+        if (!tracker_.commit(descriptor, count)) return reject();
+        channel_.set_fpga_fresh(caught_up_at_completion);
+        return true;
+    }
+
+private:
+    bool reject() noexcept {
+        invalidate();
+        return false;
+    }
+
+    hft::ChannelBooks& channel_;
+    std::vector<hft::ItchOrderEvent> events_;
+    FpgaCompletionTracker tracker_;
 };
 
 }  // namespace nexus::hw

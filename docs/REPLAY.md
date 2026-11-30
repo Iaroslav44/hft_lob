@@ -40,12 +40,12 @@ market-data entitlement is required.
 | `--snapshot-in FILE` | Restore a validated logical checkpoint before replay. |
 | `--snapshot-out FILE` | Atomically save a checkpoint after successful input EOF. |
 | `--locate N` | ITCH stock-locate code; default `1`. |
-| `--base-price N` | Lower bound of the book's fixed price window; default `0`. |
+| `--base-price N` | Inclusive price floor; sparse levels cover all higher 32-bit prices; default `0`. |
 | `--capacity N` | Maximum live orders; default `65536`, maximum `MAX_ORDERS - 1`. |
 | `--start-sequence N` | Initial next expected message; default `1`, zero rejected. |
 | `--event-quotes` | Also report BBO after each applied lifecycle event. |
 
-A restored snapshot supplies its own locate, capacity, price window and next
+A restored snapshot supplies its own locate, capacity, price floor and next
 sequence. Explicit CLI values must match. `--start-sequence` changes the sequence
 baseline of an **empty** book; use `--snapshot-in` to resume a populated book.
 Snapshot output may replace the input snapshot atomically, but cannot alias the

@@ -1,0 +1,270 @@
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include <arpa/inet.h>
+#include <linux/errqueue.h>
+#include <linux/net_tstamp.h>
+#include <net/if.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "nexus/replay/dual_feed.h"
+
+namespace {
+using Clock = std::chrono::steady_clock;
+constexpr std::string_view usage =
+    "Usage: hft_wire_probe IFACE BIND_IPV4 PORT LOCATE BASE CAPACITY SAMPLES [START] "
+    "[--software] [--line-b-port PORT] [--gap-ms MS] [--window N]";
+
+void check(int rc, const char* operation) {
+    if (rc < 0) throw std::system_error(errno, std::generic_category(), operation);
+}
+
+template<class T>
+T number(std::string_view text) {
+    T value{};
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || end != text.data() + text.size()) throw std::invalid_argument("Invalid integer");
+    return value;
+}
+
+struct Socket {
+    int fd = -1;
+    std::uint32_t receive_drops{};
+    // Linux restarts the TX notification ID at zero for each socket.
+    std::vector<std::uint32_t> sample_ids;
+    Socket() = default;
+    ~Socket() { if (fd >= 0) close(fd); }
+    Socket(const Socket&) = delete;
+    Socket& operator=(const Socket&) = delete;
+
+    std::uint16_t open(const char* iface, in_addr address, std::uint16_t port, int flags) {
+        fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        check(fd, "socket");
+        check(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, iface, std::strlen(iface) + 1), "SO_BINDTODEVICE");
+        check(setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPING_NEW, &flags, sizeof(flags)), "SO_TIMESTAMPING_NEW");
+        const int report_drops = 1;
+        check(setsockopt(fd, SOL_SOCKET, SO_RXQ_OVFL, &report_drops, sizeof(report_drops)), "SO_RXQ_OVFL");
+        sockaddr_in local{};
+        local.sin_family = AF_INET;
+        local.sin_addr = address;
+        local.sin_port = htons(port);
+        check(bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)), "bind");
+        socklen_t extent = sizeof(local);
+        check(getsockname(fd, reinterpret_cast<sockaddr*>(&local), &extent), "getsockname");
+        return ntohs(local.sin_port);
+    }
+};
+
+struct Mark {
+    std::int64_t ns = 0;
+    std::uint32_t id = 0;
+    bool has_id = false;
+    std::optional<std::uint32_t> receive_drops;
+};
+
+Mark timestamp(msghdr& message, bool software) {
+    if (message.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) throw std::runtime_error("Truncated timestamp or packet");
+    Mark result;
+    for (auto* c = CMSG_FIRSTHDR(&message); c; c = CMSG_NXTHDR(&message, c)) {
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SO_TIMESTAMPING_NEW &&
+            c->cmsg_len >= CMSG_LEN(sizeof(scm_timestamping64))) {
+            scm_timestamping64 stamps{};
+            std::memcpy(&stamps, CMSG_DATA(c), sizeof(stamps));
+            const auto& t = stamps.ts[software ? 0 : 2];
+            if (t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1000000000 ||
+                t.tv_sec > (std::numeric_limits<std::int64_t>::max() - t.tv_nsec) / 1000000000)
+                throw std::runtime_error("Invalid kernel timestamp");
+            result.ns = t.tv_sec * 1000000000 + t.tv_nsec;
+        }
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SO_RXQ_OVFL &&
+            c->cmsg_len >= CMSG_LEN(sizeof(std::uint32_t))) {
+            std::uint32_t drops;
+            std::memcpy(&drops, CMSG_DATA(c), sizeof(drops));
+            result.receive_drops = drops;
+        }
+        if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVERR &&
+            c->cmsg_len >= CMSG_LEN(sizeof(sock_extended_err))) {
+            sock_extended_err err{};
+            std::memcpy(&err, CMSG_DATA(c), sizeof(err));
+            if (err.ee_origin != SO_EE_ORIGIN_TIMESTAMPING || err.ee_errno != ENOMSG ||
+                err.ee_info != SCM_TSTAMP_SND)
+                throw std::runtime_error("Unexpected UDP error queue notification");
+            result.id = err.ee_data;
+            result.has_id = true;
+        }
+    }
+    if (result.ns == 0) throw std::runtime_error("Selected timestamp missing; check NIC RX/TX timestamp configuration");
+    return result;
+}
+
+struct Sample {
+    std::uint64_t next = 0;
+    std::int64_t rx = 0, tx = 0, process_ns = 0;
+    std::uint32_t tx_id = 0;
+    unsigned line = 0;
+    bool recovered = false;
+};
+
+struct Publication {
+    std::uint64_t next{};
+    hft::QuoteChange quote{};
+    Clock::time_point time{};
+
+    static void capture(void* context, std::uint64_t next, std::span<const hft::QuoteChange> changes) noexcept {
+        auto& publication = *static_cast<Publication*>(context);
+        publication.time = Clock::now();
+        publication.next = next;
+        publication.quote = changes.front();
+    }
+};
+
+int run(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--help") {
+        std::cout << usage << '\n';
+        return 0;
+    }
+    if (argc < 8) throw std::invalid_argument(std::string(usage));
+    int arg = 8;
+    std::uint64_t first = 1;
+    if (arg < argc && !std::string_view(argv[arg]).starts_with("--")) first = number<std::uint64_t>(argv[arg++]);
+    bool software = false;
+    std::optional<std::uint16_t> port_b;
+    unsigned gap_ms = 50, window = 32;
+    while (arg < argc) {
+        const std::string_view key = argv[arg++];
+        if (key == "--software") software = true;
+        else if (arg == argc) throw std::invalid_argument(std::string(usage));
+        else if (key == "--line-b-port") port_b = number<std::uint16_t>(argv[arg++]);
+        else if (key == "--gap-ms") gap_ms = number<unsigned>(argv[arg++]);
+        else if (key == "--window") window = number<unsigned>(argv[arg++]);
+        else throw std::invalid_argument(std::string(usage));
+    }
+    if (std::strlen(argv[1]) >= IFNAMSIZ || !if_nametoindex(argv[1]))
+        throw std::invalid_argument("Unknown network interface");
+    const auto port = number<std::uint16_t>(argv[3]);
+    const auto locate = number<std::uint16_t>(argv[4]);
+    const std::array config{hft::BookConfig{locate, number<std::uint32_t>(argv[5]), number<std::uint32_t>(argv[6])}};
+    const auto count = number<std::uint32_t>(argv[7]);
+    if (count == 0) throw std::invalid_argument("Sample count must be positive");
+    hft::ChannelBooks books(config, first);
+    Publication publication;
+    books.set_quote_listener(Publication::capture, &publication);
+    hft::DualFeed feed(books, window, std::chrono::milliseconds(gap_ms));
+    std::vector<Sample> samples(count);
+    in_addr address{};
+    if (inet_pton(AF_INET, argv[2], &address) != 1) throw std::invalid_argument("Invalid bind address");
+    const int flags = SOF_TIMESTAMPING_OPT_ID | SOF_TIMESTAMPING_OPT_TSONLY |
+        (software ? SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_RX_SOFTWARE | SOF_TIMESTAMPING_TX_SOFTWARE :
+                    SOF_TIMESTAMPING_RAW_HARDWARE | SOF_TIMESTAMPING_RX_HARDWARE | SOF_TIMESTAMPING_TX_HARDWARE);
+    std::array<Socket, 2> sockets;
+    const unsigned lines = port_b ? 2 : 1;
+    for (unsigned i = 0; i < lines; ++i) {
+        const auto bound = sockets[i].open(argv[1], address, i == 0 ? port : *port_b, flags);
+        sockets[i].sample_ids.reserve(count);
+        std::cerr << (i == 0 ? "Listening on port " : "Line B on port ") << bound << '\n';
+    }
+
+    std::array<std::uint8_t, 65536> bytes{};
+    std::uint32_t sent = 0, finished = 0;
+    auto deadline = Clock::now() + std::chrono::seconds(5);
+    unsigned preferred = 0;
+    while (finished < count) {
+        const auto now = Clock::now();
+        if (feed.expired(now)) feed.require_complete();
+        if (now >= deadline) throw std::runtime_error("Timed out waiting for a changed quote or its TX timestamp");
+        const auto until = std::min(deadline, feed.deadline().value_or(deadline));
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - now).count();
+        const auto events = static_cast<short>(sent < count ? POLLIN : 0);
+        std::array<pollfd, 2> pollers{{{sockets[0].fd, events, 0}, {sockets[1].fd, events, 0}}};
+        const auto rc = poll(pollers.data(), lines, static_cast<int>(left));
+        if (rc < 0 && errno == EINTR) continue;
+        check(rc, "poll");
+        if (!rc) continue;
+        const unsigned line = pollers[preferred].revents ? preferred : 1 - preferred;
+        preferred = lines == 2 ? 1 - line : 0;
+        auto& sock = sockets[line];
+        if (pollers[line].revents & (POLLNVAL | POLLHUP)) throw std::runtime_error("Probe socket unavailable");
+        const bool tx = pollers[line].revents & POLLERR;
+        alignas(cmsghdr) char control[512]{};
+        sockaddr_in peer{};
+        iovec io{bytes.data(), bytes.size()};
+        msghdr msg{};
+        msg.msg_name = &peer;
+        msg.msg_namelen = sizeof(peer);
+        msg.msg_iov = &io;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof(control);
+        const auto n = recvmsg(sock.fd, &msg, tx ? MSG_ERRQUEUE : 0);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        check(static_cast<int>(n), "recvmsg");
+        const auto mark = timestamp(msg, software);
+        if (tx) {
+            if (!mark.has_id || mark.id >= sock.sample_ids.size()) throw std::runtime_error("Unknown TX timestamp ID");
+            auto& sample = samples[sock.sample_ids[mark.id]];
+            if (sample.tx || mark.ns < sample.rx) throw std::runtime_error("Duplicate TX stamp or clock discontinuity");
+            sample.tx = mark.ns;
+            ++finished;
+        } else {
+            const auto start = Clock::now();
+            const auto source = line ? hft::FeedLine::B : hft::FeedLine::A;
+            if (mark.receive_drops && *mark.receive_drops != sock.receive_drops) {
+                sock.receive_drops = *mark.receive_drops;
+                feed.note_receive_loss(source, start);
+            }
+            const auto was_waiting = feed.waiting();
+            publication.next = 0;
+            feed.push(source, {bytes.data(), static_cast<std::size_t>(n)}, start);
+            if (books.ended()) throw std::runtime_error("Session ended before sample target");
+            if (!publication.next || !feed.valid()) continue;
+            const auto& bid = publication.quote.bid;
+            const auto& ask = publication.quote.ask;
+            std::array<char, 43> reply{};
+            std::memcpy(reply.data(), bytes.data(), 10);
+            hft::store_be(reply.data() + 10, publication.next);
+            reply[18] = static_cast<char>(int(bid.valid) | (int(ask.valid) << 1));
+            hft::store_be(reply.data() + 19, bid.price);
+            hft::store_be(reply.data() + 23, bid.qty);
+            hft::store_be(reply.data() + 31, ask.price);
+            hft::store_be(reply.data() + 35, ask.qty);
+            const auto written = sendto(sock.fd, reply.data(), reply.size(), 0,
+                                        reinterpret_cast<sockaddr*>(&peer), msg.msg_namelen);
+            check(static_cast<int>(written), "sendto");
+            if (static_cast<std::size_t>(written) != reply.size()) throw std::runtime_error("Incomplete quote reply");
+            samples[sent] = {publication.next, mark.ns, 0,
+                std::chrono::duration_cast<std::chrono::nanoseconds>(publication.time - start).count(),
+                static_cast<std::uint32_t>(sock.sample_ids.size()), line, was_waiting};
+            sock.sample_ids.push_back(sent++);
+        }
+        deadline = Clock::now() + std::chrono::seconds(5);
+    }
+    std::cout << "stamp_source,tx_id,next_sequence,rx_ns,tx_ns,rx_to_tx_ns,host_apply_ns,line,recovered\n";
+    for (const auto& s : samples) {
+        std::cout << (software ? "software" : "hardware") << ',' << s.tx_id << ',' << s.next << ',' << s.rx << ','
+                  << s.tx << ',' << s.tx - s.rx << ',' << s.process_ns << ',' << (s.line ? 'B' : 'A')
+                  << ',' << s.recovered << '\n';
+    }
+    return 0;
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    try { return run(argc, argv); }
+    catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+}

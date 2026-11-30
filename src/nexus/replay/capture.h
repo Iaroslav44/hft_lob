@@ -43,10 +43,10 @@ struct Packet {
     std::vector<std::span<const std::uint8_t>> messages;
 };
 
-inline Packet parse_packet(std::span<const std::uint8_t> bytes) {
+inline void parse_packet(std::span<const std::uint8_t> bytes, Packet& packet) {
+    packet.messages.clear();
     if (bytes.size() < kMoldHeaderBytes || bytes.size() > kMaxDatagramBytes)
         throw std::runtime_error("Invalid MoldUDP64 datagram size");
-    Packet packet;
     std::copy_n(bytes.begin(), packet.session.size(), packet.session.begin());
     const auto* wire = reinterpret_cast<const char*>(bytes.data());
     packet.first = hft::load_be<std::uint64_t>(wire + 10);
@@ -55,7 +55,7 @@ inline Packet parse_packet(std::span<const std::uint8_t> bytes) {
     auto payload = bytes.subspan(kMoldHeaderBytes);
     if (packet.count == kEndSessionCount || packet.count == 0) {
         if (!payload.empty()) throw std::runtime_error("Unexpected payload in control packet");
-        return packet;
+        return;
     }
     if (packet.count > payload.size() / 2)
         throw std::runtime_error("Message count exceeds packet extent");
@@ -71,6 +71,11 @@ inline Packet parse_packet(std::span<const std::uint8_t> bytes) {
         payload = payload.subspan(size);
     }
     if (!payload.empty()) throw std::runtime_error("Unexpected trailing MoldUDP64 bytes");
+}
+
+inline Packet parse_packet(std::span<const std::uint8_t> bytes) {
+    Packet packet;
+    parse_packet(bytes, packet);
     return packet;
 }
 

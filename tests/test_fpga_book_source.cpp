@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 
 #include "nexus/hw/fpga_book_source.h"
 
@@ -33,11 +34,190 @@ Bytes order(std::uint8_t id, std::uint8_t locate, std::uint8_t price = 100) {
     return r;
 }
 
-auto pair(const Bytes& a, const Bytes& b) {
-    std::array<std::uint8_t, 64> out{};
+template<std::size_t N>
+auto pair(const std::array<std::uint8_t, N>& a, const std::array<std::uint8_t, N>& b) {
+    std::array<std::uint8_t, 2 * N> out{};
     std::copy(a.begin(), a.end(), out.begin());
-    std::copy(b.begin(), b.end(), out.begin() + 32);
+    std::copy(b.begin(), b.end(), out.begin() + N);
     return out;
+}
+
+using LifecycleBytes = std::array<std::uint8_t, 40>;
+
+LifecycleBytes event(char type, std::uint8_t id, std::uint8_t offset) {
+    LifecycleBytes r{};
+    r[0] = id;
+    r[14] = static_cast<std::uint8_t>(type);
+    r[15] = 2;
+    r[32] = 1;
+    r[36] = offset;
+    return r;
+}
+
+struct QuoteLog {
+    unsigned calls{};
+    std::uint64_t next{};
+    std::size_t count{};
+    std::array<hft::QuoteChange, 2> changes{};
+    static void record(void* context, std::uint64_t next, std::span<const hft::QuoteChange> image) noexcept {
+        auto& log = *static_cast<QuoteLog*>(context);
+        require(image.size() <= log.changes.size(), "Quote callback overflow");
+        std::copy(image.begin(), image.end(), log.changes.begin());
+        ++log.calls;
+        log.next = next;
+        log.count = image.size();
+    }
+};
+
+void test_lifecycle_transactions() {
+    constexpr std::array configs{hft::BookConfig{1, 0, 1}, hft::BookConfig{2, 0, 1}};
+    hft::ChannelBooks channel(configs, 1);
+    QuoteLog log;
+    channel.set_quote_listener(QuoteLog::record, &log);
+    nexus::hw::FpgaLifecycleChannelSource source(channel, session, 2);
+    auto a = event('A', 7, 0);
+    a[34] = 1;
+    a[16] = 100;
+    a[20] = 10;
+    auto e = event('E', 7, 1);
+    e[20] = 4;
+    require(source.consume(completion(1, 2, 2), pair(a, e), true) && channel.book(1).best_bid().qty == 6 &&
+            log.calls == 1 && log.next == 3 && log.count == 1 && log.changes[0].bid.qty == 6,
+            "A dependent execution was lost after Add");
+
+    auto u = event('U', 7, 0);
+    u[24] = 9;
+    u[16] = 101;
+    u[20] = 3;
+    auto second = a;
+    second[0] = 9;
+    second[32] = 2;
+    second[16] = 195;
+    second[36] = 1;
+    require(source.consume(completion(3, 2, 2), pair(u, second), true) &&
+            !channel.book(1).contains_id(7) && channel.book(1).contains_id(9) && channel.book(2).contains_id(9),
+            "Replacement at full capacity or identical ID on a second locate failed");
+    require(log.calls == 2 && log.next == 5 && log.count == 2 &&
+            log.changes[0].locate == 1 && log.changes[0].bid.price == 101 && log.changes[0].bid.qty == 3 &&
+            log.changes[1].locate == 2 && log.changes[1].bid.price == 195 && log.changes[1].bid.qty == 10,
+            "Changed quotes from two locates did not arrive in one callback");
+
+    const std::array checkpoint{channel.checkpoint(1), channel.checkpoint(2)};
+    auto x = event('X', 9, 0);
+    x[20] = 1;
+    auto missing = event('D', 8, 1);
+    missing[32] = 2;
+    require(!source.consume(completion(5, 2, 2), pair(x, missing), true) && !channel.valid() && !source.ready() &&
+            source.next_sequence() == 5 && channel.book(1).export_orders() == checkpoint[0].orders &&
+            channel.book(2).export_orders() == checkpoint[1].orders && log.calls == 2 &&
+            !source.consume(completion(5, 1, 1), x, true),
+            "A failed transition on the second locate published a partial packet");
+
+    auto d = event('D', 9, 1);
+    d[32] = 2;
+    for (auto field : {15, 34, 35, 36, 38}) {
+        hft::ChannelBooks restarted(configs, 5, checkpoint);
+        nexus::hw::FpgaLifecycleChannelSource recovered(restarted, session, 2);
+        restarted.set_quote_listener(QuoteLog::record, &log);
+        auto invalid = d;
+        invalid[field] = field == 36 ? 0 : 4;
+        require(!recovered.consume(completion(5, 2, 2), pair(x, invalid), true) && !restarted.valid() &&
+                restarted.next_sequence() == 5 && restarted.book(1).best_bid().qty == 3 &&
+                restarted.book(2).best_bid().qty == 10 && log.calls == 2,
+                "Malformed lifecycle record changed a public book or callback");
+    }
+    hft::ChannelBooks restarted(configs, 5, checkpoint);
+    nexus::hw::FpgaLifecycleChannelSource recovered(restarted, session, 2);
+    restarted.set_quote_listener(QuoteLog::record, &log);
+    require(recovered.consume(completion(5, 2, 2), pair(x, d), true) && restarted.book(1).best_bid().qty == 2 &&
+            restarted.book(2).size() == 0 && recovered.next_sequence() == 7 && log.calls == 3 &&
+            log.next == 7 && log.count == 2, "Restart from the trusted multi-locate checkpoint failed");
+}
+
+bool checkpoint_refused(const hft::ChannelBooks& channel, std::uint16_t locate) {
+    try {
+        (void)channel.checkpoint(locate);
+        return false;
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+}
+
+LifecycleBytes add(std::uint8_t id, std::uint8_t locate, std::uint8_t price) {
+    auto r = event('A', id, 0);
+    r[32] = locate;
+    r[34] = 1;
+    r[16] = price;
+    r[20] = 10;
+    return r;
+}
+
+void test_lifecycle_freshness() {
+    constexpr std::array configs{hft::BookConfig{1, 0, 2}, hft::BookConfig{2, 0, 1}};
+    hft::ChannelBooks channel(configs, 1);
+    QuoteLog log;
+    channel.set_quote_listener(QuoteLog::record, &log);
+    nexus::hw::FpgaLifecycleChannelSource source(channel, session, 1);
+    require(source.consume(completion(1, 1, 1), add(1, 1, 100), true) &&
+            channel.valid() && log.calls == 1 && log.next == 2,
+            "Initial BBO did not arrive at the current cursor");
+    require(source.set_caught_up(2, false) && source.ready() && !channel.valid() &&
+            source.next_sequence() == 2 && log.calls == 1 && checkpoint_refused(channel, 1),
+            "A stale status at the current cursor left the book publishable");
+
+    require(source.consume(completion(2, 1, 1), add(2, 1, 110), false) &&
+            source.consume(completion(3, 1, 1), add(3, 2, 200), false) &&
+            source.consume(completion(4, 1, 1), event('D', 2, 0), false) &&
+            channel.book(1).best_bid().price == 100 && channel.book(2).best_bid().price == 200 &&
+            source.next_sequence() == 5 && !channel.valid() && log.calls == 1 &&
+            checkpoint_refused(channel, 2),
+            "A coherent but stale prefix lost state or published a quote");
+
+    require(source.set_caught_up(5, true) && channel.valid() && log.calls == 2 && log.next == 5 &&
+            log.count == 1 && log.changes[0].locate == 2 && log.changes[0].bid.price == 200 &&
+            log.changes[0].bid.qty == 10 && channel.checkpoint(2).next_sequence == 5,
+            "Catch-up did not publish exactly the net BBO change at the latest cursor");
+    require(source.set_caught_up(5, true) && log.calls == 2,
+            "A repeated current status republished the previous BBO");
+
+    require(source.consume(completion(5, 1, 1), add(4, 1, 120), false) &&
+            !channel.valid() && log.calls == 2 &&
+            source.consume(completion(6, 1, 0), {}, true) && channel.valid() &&
+            log.calls == 3 && log.next == 7 && log.count == 1 &&
+            log.changes[0].locate == 1 && log.changes[0].bid.price == 120,
+            "A current administrative completion did not release the held BBO");
+}
+
+void test_lifecycle_terminal_faults() {
+    enum class Fault { StaleCursor, FutureCursor, Device, Transition };
+    constexpr std::array configs{hft::BookConfig{1, 0, 1}};
+    for (auto fault : {Fault::StaleCursor, Fault::FutureCursor, Fault::Device, Fault::Transition}) {
+        hft::ChannelBooks channel(configs, 1);
+        QuoteLog log;
+        channel.set_quote_listener(QuoteLog::record, &log);
+        nexus::hw::FpgaLifecycleChannelSource source(channel, session, 1);
+        require(source.consume(completion(1, 1, 1), add(1, 1, 100), false) &&
+                !channel.valid() && log.calls == 0, "Could not stage an unpublished BBO");
+        switch (fault) {
+        case Fault::StaleCursor:
+            require(!source.set_caught_up(1, true), "Accepted an obsolete status cursor");
+            break;
+        case Fault::FutureCursor:
+            require(!source.set_caught_up(3, true), "Accepted a status ahead of retirement");
+            break;
+        case Fault::Device:
+            source.invalidate();
+            break;
+        case Fault::Transition:
+            require(!source.consume(completion(2, 1, 1), event('D', 9, 0), true),
+                    "A delete of an absent order passed validation");
+            break;
+        }
+        require(!source.ready() && !channel.valid() && !source.set_caught_up(2, true) &&
+                !source.consume(completion(2, 1, 0), {}, true) && source.next_sequence() == 2 &&
+                checkpoint_refused(channel, 1) && log.calls == 0,
+                "A terminal fault released a quote or allowed the old queue to resume");
+    }
 }
 
 void check_rejection(const Bytes& second, unsigned capacity, const char* why) {
@@ -77,6 +257,9 @@ void test_source_recovery() {
 
 int main() {
     test_source_recovery();
+    test_lifecycle_transactions();
+    test_lifecycle_freshness();
+    test_lifecycle_terminal_faults();
     hft::FeedBook book(1, 90, 3);
     nexus::hw::FpgaBookSource source(book, session, 1, 2);
     require(source.consume(completion(1, 3, 0), {}), "Administrative packet rejected");

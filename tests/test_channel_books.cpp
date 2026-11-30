@@ -1,0 +1,162 @@
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+
+#include "nexus/replay/dual_feed.h"
+
+namespace {
+using Bytes = std::vector<std::uint8_t>;
+const std::array configs{hft::BookConfig{1, 0, 32}, hft::BookConfig{2, 0, 32}};
+const hft::DualFeed::Time now{};
+constexpr auto budget = std::chrono::milliseconds(20);
+
+void check(bool ok, const char* message) {
+    if (!ok) { std::fprintf(stderr, "%s\n", message); std::abort(); }
+}
+template<class Fn> void rejected(Fn fn, const char* message) {
+    try { fn(); } catch (const std::runtime_error&) { return; }
+    check(false, message);
+}
+Bytes add(std::uint16_t locate, std::uint64_t id, bool buy = true) {
+    Bytes b(36);
+    const char stock[8] = {'M','O','L','D',' ',' ',' ',' '};
+    hft::encode_add_order(reinterpret_cast<char*>(b.data()), locate, 0, id, buy, 3, stock, buy ? 99 : 101);
+    return b;
+}
+Bytes frame(std::uint64_t seq, std::initializer_list<Bytes> body, bool end = false) {
+    Bytes bytes(20);
+    auto* p = reinterpret_cast<char*>(bytes.data());
+    std::memcpy(p, "SESSION001", 10);
+    hft::store_be<std::uint64_t>(p + 10, seq);
+    hft::store_be<std::uint16_t>(p + 18, end ? 0xffff : static_cast<std::uint16_t>(body.size()));
+    for (const auto& m : body) {
+        bytes.push_back(static_cast<std::uint8_t>(m.size() >> 8));
+        bytes.push_back(static_cast<std::uint8_t>(m.size()));
+        bytes.insert(bytes.end(), m.begin(), m.end());
+    }
+    return bytes;
+}
+
+void atomic_channel() {
+    hft::ChannelBooks books(configs);
+    check(books.consume(frame(1, {add(1, 7), add(2, 7, false), add(9, 7), {}})) == hft::ChannelResult::Committed,
+          "Mixed-locate packet rejected");
+    check(books.valid() && books.next_sequence() == 5 && books.book(1).best_bid().qty == 3 &&
+          books.book(2).best_ask().qty == 3, "Channel cursor or routing diverged");
+    check(books.consume(frame(3, {add(9, 7), {}, add(1, 8)})) == hft::ChannelResult::Committed &&
+          books.next_sequence() == 6, "Overlap suffix not applied");
+    rejected([&]{ books.consume(frame(6, {add(1, 10), add(2, 7)})); }, "Invalid second book accepted");
+    check(!books.valid() && books.next_sequence() == 6 && !books.book(1).contains_id(10),
+          "Late invalid transition escaped staging");
+    rejected([&]{ books.consume(frame(6, {add(1, 10)})); }, "Poisoned staging reused");
+}
+void packet_publication() {
+    struct Result {
+        unsigned calls{};
+        std::size_t count{};
+        std::uint64_t next{};
+        std::array<hft::QuoteChange, 2> changes{};
+    } result;
+    hft::ChannelBooks books(configs);
+    books.set_quote_listener([](void* context, std::uint64_t next,
+                                std::span<const hft::QuoteChange> changes) noexcept {
+        auto& out = *static_cast<Result*>(context);
+        ++out.calls;
+        out.count = changes.size();
+        out.next = next;
+        check(changes.size() <= out.changes.size(), "Published too many locates");
+        std::copy(changes.begin(), changes.end(), out.changes.begin());
+    }, &result);
+    books.consume(frame(1, {add(2, 1), add(1, 1, false), add(2, 2)}));
+    check(result.calls == 1 && result.count == 2 && result.next == 4 &&
+          result.changes[0].locate == 2 && result.changes[0].bid.qty == 6 &&
+          result.changes[1].locate == 1 && result.changes[1].ask.qty == 3, "Partial packet publication");
+    books.consume(frame(4, {add(9, 7), {}}));
+    rejected([&]{ books.consume(frame(6, {add(1, 3), add(2, 1)})); }, "Expected late rejection");
+    check(result.calls == 1 && books.next_sequence() == 6 && !books.book(1).contains_id(3),
+          "No-op or rejected packet triggered a quotation");
+}
+void overlap_and_repair() {
+    hft::ChannelBooks books(configs), golden(configs);
+    hft::DualFeed feed(books, 4, budget);
+    feed.push(hft::FeedLine::A, frame(1, {add(1, 10)}), now);
+    const auto later = frame(4, {add(2, 21, false), add(1, 12)});
+    feed.push(hft::FeedLine::A, later, now);
+    feed.push(hft::FeedLine::B, later, now);
+    check(feed.waiting() && !feed.valid() && books.next_sequence() == 2, "Forward gap published a valid quote");
+    feed.push(hft::FeedLine::B, frame(1, {add(1, 10), add(2, 20, false), add(1, 11), add(2, 21, false)}),
+              now + budget / 2);
+    golden.consume(frame(1, {add(1, 10), add(2, 20, false), add(1, 11), add(2, 21, false), add(1, 12)}));
+    for (const auto c : configs)
+        check(books.book(c.locate).export_orders() == golden.book(c.locate).export_orders(),
+              "Repacketized feeds changed FIFO state");
+    check(feed.valid() && books.next_sequence() == 6 && feed.stats().gaps == 1 &&
+          feed.stats().healed_with_alternate == 1 && feed.stats().duplicates == 1, "Incorrect A/B gap counters");
+}
+void terminal_and_corruption() {
+    hft::ChannelBooks books(configs);
+    hft::DualFeed feed(books, 3, budget);
+    feed.push(hft::FeedLine::A, frame(1, {add(1, 1), Bytes{'S'}}), now);
+    check(feed.waiting() && !feed.valid() && books.book(1).size() == 0, "Bad final ITCH block was partially applied");
+    feed.push(hft::FeedLine::B, frame(1, {add(1, 1), add(1, 2)}), now);
+    check(feed.valid() && books.book(1).size() == 2, "Intact redundant copy did not heal damage");
+    feed.push(hft::FeedLine::A, frame(4, {}, true), now);
+    feed.push(hft::FeedLine::B, frame(4, {}), now);
+    check(!feed.valid() && !books.ended(), "Future EOS made the channel tradable");
+    feed.push(hft::FeedLine::Repair, frame(3, {add(2, 1, false)}), now + budget);
+    check(books.ended() && !feed.waiting() && !feed.valid() && books.next_sequence() == 4,
+          "Repair did not retire held EOS");
+}
+void bounded_reorder() {
+    hft::ChannelBooks books(configs);
+    hft::DualFeed feed(books, 1, budget);
+    feed.push(hft::FeedLine::A, frame(3, {add(1, 3)}), now);
+    rejected([&]{ feed.push(hft::FeedLine::A, frame(5, {add(1, 5)}), now); }, "Reorder window grew past capacity");
+    check(!books.valid() && books.next_sequence() == 1, "Overflow published an uncommitted message");
+    hft::ChannelBooks other(configs);
+    hft::DualFeed timer(other, 1, budget);
+    timer.push(hft::FeedLine::A, frame(3, {}), now);
+    check(!timer.expired(now) && timer.expired(now + budget), "Gap timeout boundary incorrect");
+    rejected([&]{ timer.push(hft::FeedLine::B, frame(1, {add(1, 1)}), now + budget); }, "Expired gap healed silently");
+}
+void unknown_extent() {
+    hft::ChannelBooks books(configs);
+    hft::DualFeed feed(books, 2, budget);
+    feed.push(hft::FeedLine::A, Bytes{2, 5}, now);
+    feed.push(hft::FeedLine::B, frame(1, {}), now);
+    feed.push(hft::FeedLine::B, frame(1, {add(1, 4)}), now);
+    check(feed.waiting() && !feed.valid(), "Old heartbeat cleared an unknown loss interval");
+    check(!books.valid(), "Unbounded loss leaked a valid channel");
+    rejected([&]{ (void)books.checkpoint(1); }, "Saved a checkpoint across unbounded loss");
+    feed.push(hft::FeedLine::B, frame(2, {}, true), now);
+    check(!feed.waiting() && books.ended(), "Contiguous terminal frontier did not retire unknown loss");
+    check(books.checkpoint(1).ended, "Contiguous end did not release the checkpoint");
+}
+void snapshot_subscription_boundary() {
+    hft::ChannelBooks books(configs);
+    hft::DualFeed feed(books, 4, budget);
+    feed.push(hft::FeedLine::A, frame(3, {add(2, 11)}), now);
+    const std::array wrong{hft::BookConfig{1, 0, 32}, hft::BookConfig{3, 0, 32}};
+    hft::ChannelBooks incompatible(wrong, 3);
+    incompatible.consume(frame(3, {}));
+    rejected([&]{ feed.restore(incompatible, now); }, "Recovery changed the subscription set");
+    check(feed.waiting() && books.next_sequence() == 1 && books.book(2).size() == 0,
+          "Rejected checkpoint changed the old book");
+    hft::ChannelBooks correct(configs, 3);
+    correct.consume(frame(3, {}));
+    feed.restore(correct, now);
+    check(feed.valid() && books.next_sequence() == 4 && books.book(2).contains_id(11),
+          "Checkpoint did not apply its pending suffix");
+}
+}  // namespace
+
+int main() {
+    atomic_channel();
+    packet_publication();
+    overlap_and_repair();
+    terminal_and_corruption();
+    bounded_reorder();
+    unknown_extent();
+    snapshot_subscription_boundary();
+}
