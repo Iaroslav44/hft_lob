@@ -178,6 +178,21 @@ module bbo_driver;
                     if (m_bbo_ready || m_bbo_next_sequence !== arg || cfg_ready !== 0)
                         $fatal(1, "Snapshot did not survive output stall");
                 end
+                "pending": begin
+                    while (!(dut.completion_valid && dut.book_idle)) @(negedge clk);
+                    if (dut.completion_ready !== 0 || dut.completion_next !== arg)
+                        $fatal(1, "Expected a held packet completion");
+                end
+                "conflict": begin
+                    if (recovery_needed !== 1 || caught_up !== 0 || book_fault !== 0 ||
+                        fault_code !== 5 || fault_sequence !== arg)
+                        $fatal(1, "Terminal conflict was hidden by a held completion");
+                    // Drain the conflicting packet while the earlier quote is still stalled.
+                    while (!dut.ingress_idle) @(negedge clk);
+                    if (dut.ingress.next_sequence !== next_sequence || fault_code !== 5 ||
+                        fault_sequence !== arg || recovery_needed !== 1)
+                        $fatal(1, "Conflicting retirement advanced the ingress cursor or lost the fault");
+                end
                 "fresh": if (m_bbo_valid !== 1 || m_bbo_current !== arg[0])
                     $fatal(1, "Wrong freshness on held quote");
                 "fault_at": begin

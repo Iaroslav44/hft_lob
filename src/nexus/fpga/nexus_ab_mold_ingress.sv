@@ -36,8 +36,9 @@ module nexus_ab_mold_ingress #(
     output wire [15:0] m_completion_message_count,
     output wire [31:0] m_completion_record_count,
     output wire recovery_needed, waiting_for_copy, caught_up, idle,
-    output reg [3:0] fault_code,
-    output reg [63:0] fault_sequence, next_sequence
+    output wire [3:0] fault_code,
+    output wire [63:0] fault_sequence,
+    output reg [63:0] next_sequence
 );
     localparam integer TIMER_BITS = GAP_WAIT_CYCLES > 1 ? $clog2(GAP_WAIT_CYCLES) : 1;
     if (GAP_WAIT_CYCLES < 1) initial $fatal(1, "GAP_WAIT_CYCLES must be positive");
@@ -45,6 +46,8 @@ module nexus_ab_mold_ingress #(
     localparam [3:0] FAULT_UNCONFIGURED = 1, FAULT_MALFORMED = 2, FAULT_GAP = 4,
                      FAULT_OVERLAP = 5, FAULT_SESSION_END = 7;
     reg armed, owner, suspect, unknown_loss;
+    reg [3:0] latched_fault;
+    reg [63:0] latched_fault_sequence;
     reg [1:0] end_seen;
     wire [1:0] frame_active, ingress_enable;
     reg [63:0] observed_end [0:1], terminal_limit [0:1], damaged_end [0:1];
@@ -75,7 +78,11 @@ module nexus_ab_mold_ingress #(
     wire start = decide && |eligible && !terminal && !(unknown_loss && deadline);
     wire read_owner = ready ? choice : owner;
     wire configure = cfg_ready && cfg_valid;
-    assign recovery_needed = !armed;
+    // Contradictory validated bounds invalidate a pending completion immediately.
+    // Keep its bank locked until the downstream stream has finished draining.
+    assign recovery_needed = !armed || inconsistent;
+    assign fault_code = inconsistent ? FAULT_OVERLAP : latched_fault;
+    assign fault_sequence = inconsistent ? earliest_end : latched_fault_sequence;
     // Host-facing freshness stays low across output stalls until the shared
     // retirement cursor reaches every validated range observed on either line.
     assign caught_up = armed && !(|end_seen) && !copy_missing &&
@@ -141,7 +148,7 @@ module nexus_ab_mold_ingress #(
                 observed_end[PORT_INDEX] <= cfg_next_sequence;
                 terminal_limit[PORT_INDEX] <= 64'hffffffffffffffff;
                 end_seen[PORT_INDEX] <= 0;
-            end else if (armed && capture_done && (!damaged || bounded)) begin
+            end else if (!recovery_needed && capture_done && (!damaged || bounded)) begin
                 // A verified data header also constrains any later session end.
                 if (capture_count == 16'hffff) end_seen[PORT_INDEX] <= 1;
                 if (boundary > observed_end[PORT_INDEX]) observed_end[PORT_INDEX] <= boundary;
@@ -192,31 +199,31 @@ module nexus_ab_mold_ingress #(
             wait_cycles <= 0;
             session <= 0;
             next_sequence <= 0;
-            fault_code <= FAULT_UNCONFIGURED;
-            fault_sequence <= 0;
+            latched_fault <= FAULT_UNCONFIGURED;
+            latched_fault_sequence <= 0;
         end else if (configure) begin
             armed <= cfg_next_sequence != 0;
             if (cfg_next_sequence != 0) begin
                 session <= cfg_session;
                 next_sequence <= cfg_next_sequence;
             end
-            fault_code <= cfg_next_sequence == 0 ? FAULT_MALFORMED : 0;
-            fault_sequence <= 0;
+            latched_fault <= cfg_next_sequence == 0 ? FAULT_MALFORMED : 0;
+            latched_fault_sequence <= 0;
             suspect <= 0;
             wait_cycles <= 0;
         end else if (terminal && (inconsistent || frame_active == 0)) begin
             armed <= 0;
-            fault_code <= inconsistent ? FAULT_OVERLAP : FAULT_SESSION_END;
-            fault_sequence <= earliest_end;
+            latched_fault <= inconsistent ? FAULT_OVERLAP : FAULT_SESSION_END;
+            latched_fault_sequence <= earliest_end;
         end else if (waiting_for_copy && deadline && !repair_pending && !end_pending) begin
             armed <= 0;
-            fault_code <= FAULT_GAP;
-            fault_sequence <= next_sequence;
+            latched_fault <= FAULT_GAP;
+            latched_fault_sequence <= next_sequence;
         end else if (start) begin
             owner <= choice;
             wait_cycles <= unknown_loss ? wait_cycles + 1'b1 : 0;
             suspect <= 0;
-        end else if (retired) begin
+        end else if (retired && !inconsistent) begin
             next_sequence <= m_completion_next_sequence;
         end else if (waiting_for_copy) begin
             suspect <= 1;

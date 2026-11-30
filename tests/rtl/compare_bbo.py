@@ -175,6 +175,23 @@ def fault_and_rebuild(directory, reference, simulator):
     s.simulate(directory, simulator, expected)
 
 
+def conflicting_end(directory, reference, simulator):
+    opening = packet(1, add(5, 12, 105))
+    s = Schedule()
+    s.step("ready", 0)
+    s.send(opening)
+    s.step("hold", 2)
+    s.send(packet(2, add(6, 9, 300), delete(5)))
+    s.step("pending", 4)
+    # Line B ends the session inside A's range while its completion is stalled.
+    s.send(packet(3, count=65535), 1)
+    s.step("conflict", 3)
+    s.step("hold", 2)
+    s.step("ready", 1)
+    s.step("drain", 1)
+    s.simulate(directory, simulator, host(directory, reference, [opening]), current_at={0: 0})
+
+
 def reset_during_packet(directory, reference, simulator):
     s = Schedule()
     s.step("ready", 0)
@@ -290,7 +307,7 @@ def main():
          *sorted(rtl.glob("*.sv")), *sorted((rtl / "market_data").glob("*.sv")),
          Path(__file__).resolve().parent / "differential/bbo_driver.sv"], output / "compile.log")
     simulator = [vvp, binary]
-    for scenario in (lifecycle, fault_and_rebuild, reset_during_packet, generated):
+    for scenario in (lifecycle, fault_and_rebuild, conflicting_end, reset_during_packet, generated):
         directory = output / scenario.__name__
         directory.mkdir(exist_ok=True)
         scenario(directory, args.reference.resolve(), simulator)

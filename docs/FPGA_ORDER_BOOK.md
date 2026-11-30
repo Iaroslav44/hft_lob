@@ -69,6 +69,11 @@ cursor. Across DMA or a clock boundary, deliver these in order and invalidate
 retained quotes at every reset or accepted reconfiguration, even if the cursor
 is reused.
 
+A confirmed end-of-session sequence inside a pending data range raises a
+terminal overlap fault immediately. The book discards the pending completion
+and keeps its last committed cursor. A snapshot already offered under
+backpressure remains available as a historical quote until the consumer drains it.
+
 The arbiter can accept an in-sequence repair from either feed within
 `GAP_WAIT_CYCLES`. The existing book survives that repair. After an unrepaired
 gap, a semantic fault or reset, restart from a trusted **empty** book for this

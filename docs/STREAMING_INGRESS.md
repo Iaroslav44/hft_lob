@@ -15,6 +15,13 @@ The arbiter holds the timer at its limit until the qualifying bank entry is
 visible. Unrelated data, heartbeats and damaged copies cannot extend the wait.
 A verified session end at the missing sequence goes through the terminal check.
 
+If the validated end-of-session sequence contradicts an already observed data
+range, the A/B ingress immediately asserts `recovery_needed` with fault 5 and
+the end sequence. A stalled descriptor and its records keep their ready/valid
+ownership until drained. Once the conflict is visible, that drain cannot
+advance `next_sequence`. A shell using raw descriptors must propagate the
+terminal status and invalidate the affected batch before committing it.
+
 ## Select the event format
 
 Set the top-level parameter `EVENT_VERSION=2` on either streaming ingress to carry every displayed-order mutation used by the CPU book. The FuseSoC targets `lifecycle` and `redundant_lifecycle` select this format. The default parameter value 1 selects the original 32-byte Add Order ABI. Choose the same version in the FPGA image and host consumer before enabling the queue.
