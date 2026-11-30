@@ -33,13 +33,15 @@ the publication. `recovered=1` flags a previously held gap. This interval
 excludes time spent waiting for that datagram. `host_apply_ns` measures from
 entry to the sequencer through entry to the changed-quote callback on the
 monotonic host clock. The five-second watchdog detects missing quote changes
-or TX notifications. Missing selected timestamps and backwards clock steps
-fail the run.
+or TX notifications. A missing timestamp on a measured packet or reply,
+or a backwards clock step, fails the run. In software mode the probe verifies
+kernel RX stamping on a private loopback socket before announcing the ports.
+This startup check uses its own socket and contributes no quote samples.
 
 The probe drains at most eight RX packets and eight TX timestamps per ready
 socket and rotates the first line. Each datagram retains its own timestamp,
 peer and ancillary data. On a 96-quote WSL loopback burst, three traced runs
-each used 13 polls and 24 receive calls, down from 192 of each with the
+each used 13 polls and 24 receive calls during measurement, down from 192 of each with the
 one-message receive loop. All 96 replies and TX IDs matched in every run.
 
 For a local smoke test using Linux software timestamps, run the following from the repository root. It checks every quote, sequence and TX ID using real UDP loopback.

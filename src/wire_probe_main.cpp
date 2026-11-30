@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -102,8 +103,42 @@ Mark timestamp(msghdr& message, bool software) {
             result.has_id = true;
         }
     }
-    if (result.ns == 0) throw std::runtime_error("Selected timestamp missing; check NIC RX/TX timestamp configuration");
     return result;
+}
+
+// Linux can enable RX software stamping asynchronously. Keep the measurement
+// sockets armed while a private loopback socket verifies the receive path.
+void wait_for_software_timestamp() {
+    Socket probe;
+    probe.fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    check(probe.fd, "timestamp readiness socket");
+    const int flags = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_RX_SOFTWARE;
+    check(setsockopt(probe.fd, SOL_SOCKET, SO_TIMESTAMPING_NEW, &flags, sizeof(flags)), "SO_TIMESTAMPING_NEW");
+    sockaddr_in loop{};
+    loop.sin_family = AF_INET;
+    loop.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    check(bind(probe.fd, reinterpret_cast<sockaddr*>(&loop), sizeof(loop)), "bind timestamp readiness socket");
+    socklen_t len = sizeof(loop);
+    check(getsockname(probe.fd, reinterpret_cast<sockaddr*>(&loop), &len), "getsockname");
+    check(connect(probe.fd, reinterpret_cast<sockaddr*>(&loop), len), "connect timestamp readiness socket");
+    char byte{};
+    iovec io{&byte, sizeof(byte)};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(scm_timestamping64))];
+    const auto deadline = Clock::now() + std::chrono::seconds(2);
+    do {
+        if (send(probe.fd, &byte, sizeof(byte), 0) < 0 && errno != EINTR && errno != EAGAIN)
+            check(-1, "send timestamp readiness packet");
+        msghdr msg{};
+        msg.msg_iov = &io;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof(control);
+        const auto n = recvmsg(probe.fd, &msg, 0);
+        if (n >= 0 && timestamp(msg, true).ns != 0) return;
+        if (n < 0 && errno != EINTR && errno != EAGAIN) check(-1, "receive timestamp readiness packet");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (Clock::now() < deadline);
+    throw std::runtime_error("Kernel did not supply an RX software timestamp during startup");
 }
 
 struct Sample {
@@ -166,15 +201,18 @@ int run(int argc, char** argv) {
         (software ? SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_RX_SOFTWARE | SOF_TIMESTAMPING_TX_SOFTWARE :
                     SOF_TIMESTAMPING_RAW_HARDWARE | SOF_TIMESTAMPING_RX_HARDWARE | SOF_TIMESTAMPING_TX_HARDWARE);
     std::array<Socket, 2> sockets;
+    std::array<std::uint16_t, 2> ports{};
     const unsigned lines = port_b ? 2 : 1;
     for (unsigned i = 0; i < lines; ++i) {
-        const auto bound = sockets[i].open(argv[1], address, i == 0 ? port : *port_b, flags);
+        ports[i] = sockets[i].open(argv[1], address, i == 0 ? port : *port_b, flags);
         sockets[i].sample_ids.reserve(count);
-        std::cerr << (i == 0 ? "Listening on port " : "Line B on port ") << bound << '\n';
     }
+    if (software) wait_for_software_timestamp();
 
     constexpr unsigned budget = 8;
     nexus::net::UdpReceiveBatch<512, true> batch(budget);
+    for (unsigned i = 0; i < lines; ++i)
+        std::cerr << (i == 0 ? "Listening on port " : "Line B on port ") << ports[i] << '\n';
     std::uint32_t sent = 0, finished = 0;
     auto deadline = Clock::now() + std::chrono::seconds(5);
     const auto process = [&](unsigned line, bool tx, unsigned index) {
@@ -182,6 +220,7 @@ int run(int argc, char** argv) {
         auto& msg = batch.header(index);
         const auto mark = timestamp(msg, software);
         if (tx) {
+            if (!mark.ns) throw std::runtime_error("Selected TX timestamp missing");
             if (!mark.has_id || mark.id >= sock.sample_ids.size()) throw std::runtime_error("Unknown TX timestamp ID");
             auto& sample = samples[sock.sample_ids[mark.id]];
             if (sample.tx || mark.ns < sample.rx) throw std::runtime_error("Duplicate TX stamp or clock discontinuity");
@@ -200,6 +239,7 @@ int run(int argc, char** argv) {
             feed.push(source, bytes, start);
             if (books.ended()) throw std::runtime_error("Session ended before sample target");
             if (!publication.next || !feed.valid()) return;
+            if (!mark.ns) throw std::runtime_error("Selected RX timestamp missing on the triggering datagram");
             const auto& bid = publication.quote.bid;
             const auto& ask = publication.quote.ask;
             std::array<char, 43> reply{};
