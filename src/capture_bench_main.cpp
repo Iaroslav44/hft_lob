@@ -137,6 +137,8 @@ int run(Options opts) {
     const auto tape = load_tape(opts);
     hft::SPSCQueue<Ticket, ring_slots> ring;
     std::atomic<bool> done{false};
+    // Sampling the ring head for every arrival contends with its consumer.
+    // This separate counter measures backlog. The ring synchronises slot reuse.
     alignas(hft::kFalseSharingRange) std::atomic<std::size_t> dequeued{0};
     std::size_t dropped = 0, highwater = 0, gaps = 0, duplicates = 0, committed = 0;
     std::vector<std::int64_t> lag(tape.arrivals.size());
@@ -167,7 +169,7 @@ int run(Options opts) {
             } while (true);
             lag[i] = now - due;
             // Sampled backlog includes the new reservation and excludes observed dequeues.
-            const auto depth = published - dequeued.load(std::memory_order_acquire);
+            const auto depth = published - dequeued.load(std::memory_order_relaxed);
             if (depth >= opts.queue_limit || !ring.push({i, depth + 1, due, now})) {
                 ++dropped;
                 continue;
@@ -188,7 +190,7 @@ int run(Options opts) {
             }
             if (!ring.pop(ticket)) break;
         }
-        dequeued.store(++received, std::memory_order_release);
+        dequeued.store(++received, std::memory_order_relaxed);
         const auto& arrival = tape.arrivals[ticket.index];
         const auto payload = std::span(tape.bytes).subspan(arrival.offset, arrival.length);
         arrival_stamp.time = 0;

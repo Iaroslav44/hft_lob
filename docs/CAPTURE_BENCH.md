@@ -101,3 +101,10 @@ zero queue drops.
 This workload measures time to drain a burst with one active instrument.
 A separate single-packet run with 64 configured locates measured peak process
 RSS of 531,708 KiB before and 6,748 KiB after the change.
+
+A follow-up on the one-locate tape compared three ways to measure admission
+depth with the same book. Across 28 interleaved runs, a separate dequeue
+counter took 4.00 ms to drain the tape. Sampling the ring's consumer cursor
+took 4.16 ms, and combining the sample with the slot reservation took
+4.31 ms. The producer therefore reads a separate counter for telemetry.
+Release/acquire on the ring cursors continues to govern slot ownership.
