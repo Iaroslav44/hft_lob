@@ -82,7 +82,7 @@ public:
         }
         scratch_.messages.reserve(nexus::replay::kMaxDatagramBytes / 2);
         // The smallest routed ITCH record is a 19-byte Delete with a two-byte prefix.
-        events_.reserve(nexus::replay::kMaxDatagramBytes / 21);
+        events_.resize(nexus::replay::kMaxDatagramBytes / 21);
         dirty_.reserve(configs.size());
         changes_.reserve(configs.size());
     }
@@ -148,36 +148,31 @@ private:
         if (release) publish_quotes();
     }
 
-    // The FPGA consumer validates the record ABI and message offsets before
-    // this call. Both ingress paths commit through the same staging books.
-    bool commit_normalized(const Session& session, std::uint64_t first, std::uint16_t message_count,
-                           std::span<const ItchOrderEvent> decoded) noexcept {
-        if (failed_ || ended_ || terminal_ || first != next_ || (session_ && *session_ != session) ||
-            message_count == nexus::replay::kEndSessionCount || decoded.size() > message_count ||
-            decoded.size() > events_.capacity() || first > std::numeric_limits<std::uint64_t>::max() - message_count) {
-            invalidate();
-            return false;
-        }
-        events_.clear();
-        for (const auto& event : decoded) {
-            if (auto* books = routes_[event.locate]) events_.push_back({books, event});
-        }
+    void route_event(const ItchOrderEvent& event) noexcept {
+        // Wire records fit by datagram length; the DMA source checks its count
+        // against this same buffer before decoding the first record.
+        if (auto* books = routes_[event.locate]) events_[event_count_++] = {books, event};
+    }
+
+    // The DMA source has checked the descriptor, all offsets and every record
+    // before applying these routed events to the staging and visible books.
+    bool commit_normalized(std::uint64_t next, bool caught_up) noexcept {
         if (!apply_events()) return false;
-        session_ = session;
-        next_ = first + message_count;
-        required_ = std::max(required_, next_);
-        publish_quotes();
+        next_ = required_ = next;
+        ingress_current_ = caught_up;
+        if (caught_up) publish_quotes();
         return true;
     }
 
     bool apply_events() noexcept {
-        for (const auto& item : events_) {
+        const auto packet = std::span(events_).first(event_count_);
+        for (const auto& item : packet) {
             if (item.books->staged.apply_parsed(item.event) != IngestResult::Applied) {
                 invalidate();
                 return false;
             }
         }
-        for (const auto& item : events_) {
+        for (const auto& item : packet) {
             // Identical books and an already validated event sequence guarantee success.
             if (item.books->visible.apply_parsed(item.event) != IngestResult::Applied) {
                 invalidate();
@@ -243,7 +238,7 @@ private:
     }
     ChannelResult consume_packet(const Packet& p) {
         if (failed_) throw std::runtime_error("Channel requires a fresh checkpoint");
-        events_.clear();
+        event_count_ = 0;
         for (std::size_t i = 0; i < p.messages.size(); ++i) {
             const auto bytes = p.messages[i];
             if (bytes.empty()) continue;
@@ -251,7 +246,7 @@ private:
             const auto result = parse_itch_order_event(reinterpret_cast<const char*>(bytes.data()), bytes.size(), event);
             if (result == ItchParseResult::Invalid) throw InvalidItch("Invalid ITCH at sequence " + std::to_string(p.first + i));
             if (result == ItchParseResult::Parsed && p.first <= next_ && p.first + i >= next_) {
-                if (auto* books = routes_[event.locate]) events_.push_back({books, event});
+                route_event(event);
             }
         }
         observe(p);
@@ -270,6 +265,7 @@ private:
     std::vector<Books*> routes_;
     std::vector<std::unique_ptr<Books>> books_;
     std::vector<RoutedEvent> events_;
+    std::size_t event_count_{};
     std::vector<Books*> dirty_;
     std::vector<QuoteChange> changes_;
     QuoteListener listener_{};

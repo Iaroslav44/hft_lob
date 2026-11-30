@@ -26,7 +26,7 @@ module tb_streaming_ingress;
     wire [63:0] m_completion_first_sequence, m_completion_next_sequence;
     wire [15:0] m_completion_message_count;
     wire [31:0] m_completion_record_count;
-    wire recovery_needed, duplicate_pulse, accepted_pulse, decoder_reject, idle;
+    wire recovery_needed, duplicate_pulse, accepted_pulse, decoder_reject, idle, caught_up;
     wire [3:0] fault_code;
     wire [63:0] fault_sequence, expected_sequence;
 
@@ -189,8 +189,10 @@ module tb_streaming_ingress;
         expected_id = 2;
         expected_record_sequence = 102;
         retire();
+        if (caught_up) $fatal(1, "Retiring one of two buffered packets marked the older cursor current");
         wait_descriptor(102);
         retire();
+        if (!caught_up) $fatal(1, "Retirement of the final buffered packet did not release the book");
 
         send_frame(104, 3, 1);
         wait (recovery_needed && idle);

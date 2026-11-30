@@ -47,8 +47,9 @@ module capture_driver #(parameter integer MAX_PACKET_BYTES = 2048, parameter bit
             .s_axis_tready(input_ready), .next_sequence(expected_sequence), .waiting_for_copy(), .caught_up(queue_current), .*
         );
     end else if (STREAMING) begin : stream
-        assign queue_current = !recovery_needed;
-        nexus_streaming_mold_ingress #(.MAX_PACKET_BYTES(MAX_PACKET_BYTES), .EVENT_VERSION(EVENT_VERSION)) dut (.*);
+        nexus_streaming_mold_ingress #(.MAX_PACKET_BYTES(MAX_PACKET_BYTES), .EVENT_VERSION(EVENT_VERSION)) dut (
+            .caught_up(queue_current), .*
+        );
     end else begin : buffered
         assign queue_current = !recovery_needed;
         nexus_mold_ingress_with_completion #(.MAX_PACKET_BYTES(MAX_PACKET_BYTES)) dut (.*);

@@ -48,7 +48,7 @@ module nexus_ab_mold_ingress #(
     reg [63:0] observed_end [0:1], terminal_limit [0:1], damaged_end [0:1];
     reg [79:0] session;
     reg [TIMER_BITS-1:0] wait_cycles;
-    wire [1:0] available, bank_idle, valid, bad, suspect_copy, old, ahead, covers, heartbeat, end_marker;
+    wire [1:0] available, bank_idle, valid, bad, old, ahead, covers, heartbeat, end_marker;
     wire [1:0] unbounded_copy;
     wire [79:0] pkt_session [0:1];
     wire [63:0] seq [0:1];
@@ -66,11 +66,10 @@ module nexus_ab_mold_ingress #(
     wire [63:0] earliest_end = terminal_limit[0] < terminal_limit[1] ? terminal_limit[0] : terminal_limit[1];
     wire inconsistent = observed_end[0] > earliest_end || observed_end[1] > earliest_end;
     wire terminal = decide && ((|end_marker) || inconsistent);
-    wire unbounded_loss = unknown_loss || (|unbounded_copy);
-    wire copy_missing = (|ahead) || (|suspect_copy) || suspect || unbounded_loss ||
+    wire copy_missing = (|ahead) || suspect || unknown_loss ||
                         damaged_end[0] > next_sequence || damaged_end[1] > next_sequence;
     wire deadline = wait_cycles == TIMER_BITS'(GAP_WAIT_CYCLES - 1);
-    wire start = decide && |eligible && !terminal && !(unbounded_loss && deadline);
+    wire start = decide && |eligible && !terminal && !(unknown_loss && deadline);
     wire read_owner = ready ? choice : owner;
     wire configure = cfg_ready && cfg_valid;
     assign recovery_needed = !armed;
@@ -87,28 +86,11 @@ module nexus_ab_mold_ingress #(
 
     for (genvar i = 0; i < 2; i = i + 1) begin : port
         localparam integer PORT_INDEX = i;
-        wire header_complete, packet_abort;
-        wire usable_header = header_complete && (!packet_abort || TRUST_ABORT_HEADER) &&
-                             pkt_session[PORT_INDEX] == session && seq[PORT_INDEX] != 0;
         wire trusted = valid[PORT_INDEX] && !bad[PORT_INDEX];
         wire control_packet = count[PORT_INDEX] == 0 || count[PORT_INDEX] == 16'hffff;
         // The receive scanner has already checked that this sum cannot wrap.
         wire [63:0] range_end = seq[PORT_INDEX] + {48'd0, count[PORT_INDEX]};
         assign bad[PORT_INDEX] = valid[PORT_INDEX] && (error_code[PORT_INDEX] != 0 || pkt_session[PORT_INDEX] != session);
-        // A damaged late copy of a range already retired needs no recovery.
-        // Treat an unreadable, foreign or wrapping header conservatively.
-        wire past_range = usable_header && seq[PORT_INDEX] < next_sequence &&
-                          (control_packet || (range_end >= seq[PORT_INDEX] && range_end <= next_sequence));
-        assign suspect_copy[PORT_INDEX] = bad[PORT_INDEX] && !past_range;
-        wire bounded_range = usable_header && !control_packet && range_end >= seq[PORT_INDEX];
-        assign unbounded_copy[PORT_INDEX] = suspect_copy[PORT_INDEX] && !bounded_range;
-        // A shorter replacement packet resolves only the prefix it retires.
-        always @(posedge clk or negedge rst_n) begin
-            if (!rst_n) damaged_end[PORT_INDEX] <= 0;
-            else if (configure) damaged_end[PORT_INDEX] <= cfg_next_sequence;
-            else if (decide && suspect_copy[PORT_INDEX] && bounded_range && range_end > damaged_end[PORT_INDEX])
-                damaged_end[PORT_INDEX] <= range_end;
-        end
         assign old[PORT_INDEX] = trusted && (control_packet ? seq[PORT_INDEX] < next_sequence : range_end <= next_sequence);
         assign ahead[PORT_INDEX] = trusted && seq[PORT_INDEX] > next_sequence;
         assign covers[PORT_INDEX] = trusted && !control_packet && seq[PORT_INDEX] <= next_sequence && range_end > next_sequence;
@@ -117,12 +99,28 @@ module nexus_ab_mold_ingress #(
         // A heartbeat at the current cursor cannot vouch for a lost range.
         wire superseded = trusted && count[PORT_INDEX] == 0 && seq[PORT_INDEX] == next_sequence && copy_missing;
         wire pop = !armed || (retired && owner == PORT_INDEX) || (decide && (bad[PORT_INDEX] || old[PORT_INDEX] || superseded));
-        wire capture_valid;
+        wire capture_done, capture_header_complete, capture_abort, capture_bad;
         wire [79:0] capture_session;
         wire [63:0] capture_sequence;
         wire [15:0] capture_count;
-        wire [63:0] boundary = capture_count == 16'hffff ? capture_sequence :
-                               capture_sequence + {48'd0, capture_count};
+        wire control = capture_count == 0 || capture_count == 16'hffff;
+        wire [64:0] range_limit = {1'b0, capture_sequence} + {49'd0, capture_count};
+        wire [63:0] boundary = control ? capture_sequence : range_limit[63:0];
+        wire same_session = capture_session == session;
+        wire damaged = capture_bad || !same_session;
+        wire usable_header = capture_header_complete && (!capture_abort || TRUST_ABORT_HEADER) &&
+                             same_session && capture_sequence != 0;
+        wire bounded = usable_header && !control && !range_limit[64];
+        wire stale_control = usable_header && control && capture_sequence < next_sequence;
+        assign unbounded_copy[PORT_INDEX] = capture_done && damaged && !bounded && !stale_control;
+        // Record damage at TLAST even when the other slot is locked or an
+        // earlier duplicate is at the head. A short repair covers only its prefix.
+        always @(posedge clk or negedge rst_n) begin
+            if (!rst_n) damaged_end[PORT_INDEX] <= 0;
+            else if (configure) damaged_end[PORT_INDEX] <= cfg_next_sequence;
+            else if (armed && capture_done && damaged && bounded && boundary > damaged_end[PORT_INDEX])
+                damaged_end[PORT_INDEX] <= boundary;
+        end
         always @(posedge clk or negedge rst_n) begin
             if (!rst_n) begin
                 observed_end[PORT_INDEX] <= 0;
@@ -132,7 +130,8 @@ module nexus_ab_mold_ingress #(
                 observed_end[PORT_INDEX] <= cfg_next_sequence;
                 terminal_limit[PORT_INDEX] <= 64'hffffffffffffffff;
                 end_seen[PORT_INDEX] <= 0;
-            end else if (armed && capture_valid && capture_session == session) begin
+            end else if (armed && capture_done && (!damaged || bounded)) begin
+                // A verified data header also constrains any later session end.
                 if (capture_count == 16'hffff) end_seen[PORT_INDEX] <= 1;
                 if (boundary > observed_end[PORT_INDEX]) observed_end[PORT_INDEX] <= boundary;
                 if (capture_count == 16'hffff && capture_sequence < terminal_limit[PORT_INDEX])
@@ -145,8 +144,8 @@ module nexus_ab_mold_ingress #(
             .s_axis_tkeep(s_axis_tkeep[8*PORT_INDEX +: 8]), .s_axis_tvalid(s_axis_tvalid[PORT_INDEX] && ingress_enable[PORT_INDEX]),
             .s_axis_tlast(s_axis_tlast[PORT_INDEX]), .s_axis_tuser(s_axis_tuser[PORT_INDEX]),
             .s_axis_tready(available[PORT_INDEX]), .idle(bank_idle[PORT_INDEX]), .packet_valid(valid[PORT_INDEX]),
-            .packet_header_complete(header_complete), .packet_abort(packet_abort),
-            .frame_active(frame_active[PORT_INDEX]), .capture_valid(capture_valid),
+            .frame_active(frame_active[PORT_INDEX]), .capture_done(capture_done), .capture_bad(capture_bad),
+            .capture_header_complete(capture_header_complete), .capture_abort(capture_abort),
             .capture_session(capture_session), .capture_sequence(capture_sequence), .capture_count(capture_count),
             .packet_lock(start && choice == PORT_INDEX), .packet_pop(pop), .packet_session(pkt_session[PORT_INDEX]),
             .packet_sequence(seq[PORT_INDEX]), .packet_count(count[PORT_INDEX]), .packet_records(records[PORT_INDEX]),
@@ -162,14 +161,14 @@ module nexus_ab_mold_ingress #(
         .record_data(data[owner]), .record_offset(offset[owner]), .*
     );
 
-    assign waiting_for_copy = decide && !terminal && (unbounded_loss || (!start && copy_missing));
+    assign waiting_for_copy = decide && !terminal && (unknown_loss || (!start && copy_missing));
 
     // With no usable header a later data packet cannot establish the upper
     // bound of the lost range. Only a checkpoint or valid EOS can do that.
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) unknown_loss <= 0;
         else if (configure) unknown_loss <= 0;
-        else if (decide && |unbounded_copy) unknown_loss <= 1;
+        else if (armed && |unbounded_copy) unknown_loss <= 1;
     end
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -201,7 +200,7 @@ module nexus_ab_mold_ingress #(
             fault_sequence <= next_sequence;
         end else if (start) begin
             owner <= choice;
-            wait_cycles <= unbounded_loss ? wait_cycles + 1'b1 : 0;
+            wait_cycles <= unknown_loss ? wait_cycles + 1'b1 : 0;
             suspect <= 0;
         end else if (retired) begin
             next_sequence <= m_completion_next_sequence;

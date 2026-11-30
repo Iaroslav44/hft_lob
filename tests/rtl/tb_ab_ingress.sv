@@ -432,6 +432,31 @@ module ab_ingress_scenarios #(parameter bit TRUST_ABORT_HEADER = 0) (output reg 
             (!TRUST_ABORT_HEADER && (fault_code != 4 || fault_sequence != 760)))
             $fatal(1, "A parser error masked the sticky upstream abort");
 
+        // Port B hides a damaged future range behind an old heartbeat while
+        // port A holds a descriptor. Retirement must never release the quote.
+        configure(800);
+        hold_completions = 1;
+        expect_order(800, 1);
+        expect_completion(800, 1, 1);
+        frame(0, 800, 1, 3'b001, 0);
+        wait (m_completion_valid);
+        frame(1, 800, 0, 0, 0);
+        frame(1, 802, 1, 3'b001, 0, 0, 6);
+        hold_completions = 0;
+        wait (next_sequence == 801);
+        @(negedge clk);
+        if (caught_up) $fatal(1, "A queued damaged copy released a stale quote");
+        wait (recovery_needed && idle);
+        if (fault_code != 4 || fault_sequence != 801)
+            $fatal(1, "Hidden damaged range did not require repair");
+
+        configure(850);
+        frame(0, 851, 1, 3'b001, 1);
+        frame(1, 850, 16'hffff, 0, 0);
+        wait (recovery_needed && idle);
+        if (fault_code != 5 || fault_sequence != 850)
+            $fatal(1, "EOS retired ahead of a damaged packet with a trusted range");
+
         configure(64'hffffffffffffffff);
         frame(0, 64'hffffffffffffffff, 16'hffff, 0, 0);
         wait (recovery_needed && idle);

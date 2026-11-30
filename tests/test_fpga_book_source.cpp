@@ -188,6 +188,34 @@ void test_lifecycle_freshness() {
             "A current administrative completion did not release the held BBO");
 }
 
+void test_lifecycle_checkpoint_session() {
+    constexpr std::array configs{hft::BookConfig{1, 0, 1}};
+    hft::ChannelBooks channel(configs);
+    nexus::hw::FpgaLifecycleChannelSource source(channel, session, 1);
+    require(source.consume(completion(1, 1, 1), add(1, 1, 100), true), "Could not establish a checkpoint");
+    const std::array snapshots{channel.checkpoint(1)};
+    hft::ChannelBooks restored(configs, 2, snapshots);
+    auto foreign = session;
+    ++foreign[0];
+    try {
+        nexus::hw::FpgaLifecycleChannelSource rejected(restored, foreign, 1);
+        require(false, "Opened a DMA source for another checkpoint session");
+    } catch (const std::invalid_argument&) {}
+    require(restored.valid() && restored.checkpoint(1).session == session,
+            "Rejected DMA source changed the restored book");
+}
+
+void test_lifecycle_record_limit() {
+    constexpr std::array configs{hft::BookConfig{1, 0, 4}};
+    hft::ChannelBooks channel(configs);
+    nexus::hw::FpgaLifecycleChannelSource source(channel, session, 1);
+    auto second = add(8, 2, 99);
+    second[36] = 1;
+    require(!source.consume(completion(1, 2, 2), pair(add(7, 1, 100), second), true) &&
+            !source.ready() && channel.next_sequence() == 1 && channel.book(1).size() == 0,
+            "Filtering an unsubscribed record bypassed the DMA queue limit");
+}
+
 void test_lifecycle_terminal_faults() {
     enum class Fault { StaleCursor, FutureCursor, Device, Transition };
     constexpr std::array configs{hft::BookConfig{1, 0, 1}};
@@ -259,6 +287,8 @@ int main() {
     test_source_recovery();
     test_lifecycle_transactions();
     test_lifecycle_freshness();
+    test_lifecycle_checkpoint_session();
+    test_lifecycle_record_limit();
     test_lifecycle_terminal_faults();
     hft::FeedBook book(1, 90, 3);
     nexus::hw::FpgaBookSource source(book, session, 1, 2);

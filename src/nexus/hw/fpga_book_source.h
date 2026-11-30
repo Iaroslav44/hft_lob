@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "nexus/hw/fpga_completion.h"
@@ -87,26 +88,29 @@ class FpgaLifecycleChannelSource {
 public:
     FpgaLifecycleChannelSource(hft::ChannelBooks& channel, const FpgaSession& session,
                                std::size_t max_records)
-        : channel_(channel), events_(max_records) {
-        tracker_.arm(session, channel.next_sequence());
+        : channel_(channel), max_records_(std::min(max_records, channel.events_.size())) {
+        if (channel.failed_ || !channel.ingress_current_ ||
+            (channel.session_ && (*channel.session_ != session || !channel.valid())))
+            throw std::invalid_argument("Expected a current checkpoint for the configured FPGA session");
+        channel_.session_ = session;
         channel_.set_fpga_fresh(false);
     }
     FpgaLifecycleChannelSource(const FpgaLifecycleChannelSource&) = delete;
     FpgaLifecycleChannelSource& operator=(const FpgaLifecycleChannelSource&) = delete;
 
-    [[nodiscard]] bool ready() const noexcept { return tracker_.ready(); }
+    [[nodiscard]] bool ready() const noexcept { return ready_; }
     [[nodiscard]] std::uint64_t next_sequence() const noexcept { return channel_.next_sequence(); }
 
     // A terminal device, DMA or session fault requires a fresh checkpoint.
     void invalidate() noexcept {
-        tracker_.reset();
+        ready_ = false;
         channel_.invalidate();
     }
 
     // The driver delivers same-generation status in order with DMA completions.
     // A held channel can continue committing coherent prefixes without publishing BBO.
     [[nodiscard]] bool set_caught_up(std::uint64_t observed_next_sequence, bool caught_up) noexcept {
-        if (!tracker_.ready() || observed_next_sequence != tracker_.next_sequence()) return reject();
+        if (!ready_ || observed_next_sequence != channel_.next_sequence()) return reject();
         channel_.set_fpga_fresh(caught_up);
         return true;
     }
@@ -116,11 +120,13 @@ public:
                                bool caught_up_at_completion) noexcept {
         FpgaPacketCompletion descriptor{};
         const auto count = records.size() / kFpgaLifecycleBytes;
-        if (records.size() % kFpgaLifecycleBytes || count > events_.size() ||
+        if (!ready_ || records.size() % kFpgaLifecycleBytes || count > max_records_ ||
             !decode_fpga_packet_completion(completion.data(), completion.size(), descriptor) ||
-            !tracker_.validate(descriptor, count))
+            descriptor.record_count != count || descriptor.first_sequence != channel_.next_sequence() ||
+            channel_.session_ != descriptor.session)
             return reject();
 
+        channel_.event_count_ = 0;
         std::uint16_t previous{};
         for (std::size_t i = 0; i < count; ++i) {
             FpgaLifecycleEvent decoded{};
@@ -128,14 +134,9 @@ public:
                 decoded.message_offset >= descriptor.message_count || (i && decoded.message_offset <= previous))
                 return reject();
             previous = decoded.message_offset;
-            events_[i] = decoded.order;
+            channel_.route_event(decoded.order);
         }
-        channel_.set_fpga_fresh(false);
-        if (!channel_.commit_normalized(descriptor.session, descriptor.first_sequence,
-                                        descriptor.message_count, std::span(events_).first(count)))
-            return reject();
-        if (!tracker_.commit(descriptor, count)) return reject();
-        channel_.set_fpga_fresh(caught_up_at_completion);
+        if (!channel_.commit_normalized(descriptor.next_sequence, caught_up_at_completion)) return reject();
         return true;
     }
 
@@ -146,8 +147,8 @@ private:
     }
 
     hft::ChannelBooks& channel_;
-    std::vector<hft::ItchOrderEvent> events_;
-    FpgaCompletionTracker tracker_;
+    const std::size_t max_records_;
+    bool ready_{true};
 };
 
 }  // namespace nexus::hw

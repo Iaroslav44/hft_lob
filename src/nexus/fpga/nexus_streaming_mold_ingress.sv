@@ -44,7 +44,8 @@ module nexus_streaming_mold_ingress #(
     output wire        duplicate_pulse,
     output wire        accepted_pulse,
     output wire        decoder_reject,
-    output wire        idle
+    output wire        idle,
+    output wire        caught_up
 );
     wire bank_ready, bank_idle, retire_ready, retired;
     wire packet_valid, packet_accept, packet_ready;
@@ -61,6 +62,9 @@ module nexus_streaming_mold_ingress #(
 
     assign s_axis_tready = bank_ready && !configure;
     assign idle = bank_idle && retire_ready;
+    // Each complete frame remains in its bank until classified or retired.
+    // A partial frame alone cannot establish a new sequence boundary.
+    assign caught_up = !recovery_needed && !packet_valid;
     // Format faults are resolved by the receive scanner before admission.
     assign decoder_reject = 1'b0;
 
@@ -107,8 +111,8 @@ module moldudp64_event_banks #(
     input wire [7:0] s_axis_tkeep,
     input wire s_axis_tvalid, s_axis_tlast, s_axis_tuser,
     output wire s_axis_tready, idle,
-    output wire packet_valid, packet_header_complete, packet_abort,
-    output wire frame_active, capture_valid,
+    output wire packet_valid,
+    output wire frame_active, capture_done, capture_header_complete, capture_abort, capture_bad,
     output wire [79:0] capture_session,
     output wire [63:0] capture_sequence,
     output wire [15:0] capture_count,
@@ -165,15 +169,18 @@ module moldudp64_event_banks #(
     );
 
     assign frame_active = receiving;
-    assign capture_valid = transfer && s_axis_tlast && frame_error == 0;
+    assign capture_done = transfer && s_axis_tlast;
+    assign capture_header_complete = frame_header_complete;
+    assign capture_abort = abort_seen || s_axis_tuser;
+    assign capture_bad = frame_error != 0;
     assign capture_session = frame_session;
     assign capture_sequence = frame_sequence;
     assign capture_count = frame_count;
 
     reg [15:0] record_count;
     wire [15:0] next_record_count = record_count + {15'd0, event_valid};
-    reg [117:0] header [0:1];
-    assign {packet_abort, packet_header_complete, packet_session, packet_count, packet_error, packet_records} = header[read_slot];
+    reg [115:0] header [0:1];
+    assign {packet_session, packet_count, packet_error, packet_records} = header[read_slot];
     assign packet_sequence = sequences[read_slot];
 
     // The memory has one write and one read port. Only the owning packet's
@@ -185,8 +192,7 @@ module moldudp64_event_banks #(
         if (transfer && event_valid)
             events[{write_slot, record_count[ADDR_BITS-1:0]}] <= {event_offset, event_data};
         if (transfer && s_axis_tlast) begin
-            header[write_slot] <= {abort_seen || s_axis_tuser, frame_header_complete,
-                                   frame_session, frame_count, frame_error, next_record_count};
+            header[write_slot] <= {frame_session, frame_count, frame_error, next_record_count};
             sequences[write_slot] <= frame_sequence;
         end
         if (record_read && packet_valid)
