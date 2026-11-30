@@ -53,12 +53,14 @@ transition. A late duplicate or the overlapping prefix of a repacketized copy
 cannot apply twice. The redundant lines are expected to carry identical message
 content for a given session and sequence. There is no historical payload archive.
 
-A future datagram makes the channel stale. The bounded window holds the
-datagram while either line can supply the missing prefix. A framed packet
+A future datagram makes the channel stale. The bounded window holds payloads
+and the end marker while either line can supply the missing prefix. Future
+heartbeats advance the observed frontier without consuming a slot. A framed packet
 with invalid ITCH bytes is quarantined until a valid copy covers its whole
 range. With unreadable framing or an observed kernel receive-queue drop the
 upper bound is unknown. A delayed heartbeat from the other line cannot clear
-this uncertainty. An explicit fresh checkpoint or a contiguous session end can.
+this uncertainty. The channel refuses checkpoint export throughout the gap.
+An explicit fresh checkpoint or a contiguous session end resolves the loss.
 
 Network repair requests contain the ten session bytes, the first missing sequence
 and the requested message count in network byte order. The connected unicast
@@ -75,7 +77,9 @@ cursor, gap episode and loss generation. A cooperating provider must acquire
 a fresh, common-cursor image **after** that request, then atomically rename
 each completed NXSBOOK1 file over its configured pathname. In-place overwrites
 and already present generations cannot clear unknown loss. The receiver buffers
-live ranges during the handoff. Another loss requires a new generation.
+live ranges during the handoff. The snapshot deadline remains in effect as
+these ranges arrive. Network retries resume only after the snapshot swap if a
+known range still needs repair. Another loss requires a new generation.
 The producer supplies authoritative FIFO state. Authentication, obtaining a venue
 snapshot, and conversion from venue-specific ordering are external to this
 native file interface. An exhausted reorder window, incompatible checkpoint,

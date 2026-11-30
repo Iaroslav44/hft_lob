@@ -29,17 +29,16 @@ public:
     using Time = Clock::time_point;
 
     DualFeed(ChannelBooks& channel, std::size_t window, Clock::duration wait)
-        : channel_(channel), wait_(wait) {
+        : channel_(channel), packet_(channel.scratch_), wait_(wait) {
         if (!window || window > 1024 || wait <= Clock::duration::zero())
             throw std::invalid_argument("Invalid feed recovery window");
         pending_.resize(window);
         for (auto& slot : pending_) slot.bytes.reserve(nexus::replay::kMaxDatagramBytes);
-        packet_.messages.reserve(nexus::replay::kMaxDatagramBytes / 2);
     }
     [[nodiscard]] const DualFeedStats& stats() const noexcept { return stats_; }
     [[nodiscard]] bool waiting() const noexcept { return gap_since_.has_value(); }
     [[nodiscard]] bool expired(Time now) const noexcept { return waiting() && now >= deadline_; }
-    [[nodiscard]] bool valid() const noexcept { return !waiting() && channel_.valid(); }
+    [[nodiscard]] bool valid() const noexcept { return channel_.valid(); }
     [[nodiscard]] std::optional<Time> deadline() const noexcept {
         if (gap_since_) return deadline_;
         return std::nullopt;
@@ -62,8 +61,8 @@ public:
         return MoldRequest{*channel_.session_, first,
                            static_cast<std::uint16_t>(std::min<std::uint64_t>(65535, until - first))};
     }
-    // The caller supplies the same configured books at an authoritative active
-    // checkpoint. Preserve all future evidence including the terminal boundary.
+    // Swap the configured books with an authoritative active checkpoint. The
+    // caller takes back the stale prefix; all observed future evidence stays here.
     void restore(ChannelBooks& replacement, Time now, bool fresh_after_loss = false) {
         if (!waiting() || (unknown_loss_ && !fresh_after_loss) || !replacement.valid() || !replacement.session_ ||
             (channel_.session_ && replacement.session_ != channel_.session_) ||
@@ -81,8 +80,9 @@ public:
         }
         replacement.required_ = std::max(replacement.required_, channel_.required_);
         replacement.terminal_ = channel_.terminal_;
+        replacement.ingress_current_ = false;
         replacement.inherit_quote_listener(channel_);
-        channel_ = std::move(replacement);
+        std::swap(channel_, replacement);
         channel_.queue_quote_image();
         unknown_loss_ = hold_ = false;
         repair_used_ = true;
@@ -141,7 +141,9 @@ public:
         }
         if (result == ChannelResult::Gap) {
             begin_gap(line, now);
-            retain(bytes);
+            // observe() has already recorded the heartbeat frontier. Only
+            // payload and an end marker need to be replayed after the gap.
+            if (packet_.count != 0) retain(bytes);
             return true;
         }
         if (result == ChannelResult::Duplicate) ++stats_.duplicates;
@@ -165,7 +167,8 @@ private:
             ++stats_.healed;
             if (alternate_ && !repair_used_) ++stats_.healed_with_alternate;
             gap_since_.reset();
-            if (automatic_publication_ && channel_.valid()) channel_.publish_quotes();
+            channel_.ingress_current_ = true;
+            if (automatic_publication_) channel_.publish_quotes();
         }
     }
 
@@ -176,6 +179,7 @@ private:
     };
     void begin_gap(FeedLine line, Time now) {
         if (gap_since_) return;
+        channel_.ingress_current_ = false;
         gap_since_ = now;
         deadline_ = now + wait_;
         gap_line_ = line;
@@ -219,7 +223,8 @@ private:
 
     ChannelBooks& channel_;
     std::vector<Pending> pending_;
-    nexus::replay::Packet packet_;
+    // The channel owns its single-writer decode scratch across checkpoint swaps.
+    nexus::replay::Packet& packet_;
     Clock::duration wait_;
     std::optional<Time> gap_since_;
     Time deadline_{};

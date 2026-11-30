@@ -114,6 +114,48 @@ class LiveTests(unittest.TestCase):
             state, _ = self.run_live([("a", packet(i, add(i))) for i in range(1, 41)], *options)
             self.assertEqual((state["books"][0]["orders"], state["next_sequence"]), (40, 41))
 
+    def test_future_heartbeats_share_the_observed_frontier(self):
+        datagrams = [("a", packet(i)) for i in (2, 3, 4)]
+        datagrams.append(("a", packet(1, add(1), add(2), add(3))))
+        state, _ = self.run_live(datagrams, "--window", 1, "--gap-ms", 500)
+        self.assertEqual((state["valid"], state["next_sequence"], state["peak_pending"]), (True, 4, 0))
+
+    def test_buffered_end_publishes_terminal_status(self):
+        def drive(send):
+            send("a", packet(3, count=65535))
+            send("a", packet(1, add(1), add(2)))
+        rows, _ = self.interact(["--event-quotes", "--gap-ms", 500], drive)
+        last = [r for r in rows if r["event"] == "status"][-1]
+        self.assertEqual((last["next_sequence"], last["book_consistent"], last["feed_live"],
+                          last["valid"]), (3, True, False, False))
+
+    def test_snapshot_handoff_keeps_its_deadline_with_future_data(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+            server.bind(("127.0.0.1", 0))
+            snap = Path(tmp) / "fresh.snap"
+            opts = ["--symbol", "1:0:16", "--recovery-server", "127.0.0.1:" + str(server.getsockname()[1]),
+                    "--recovery-snapshot", snap, "--event-quotes", "--attempts", 1, "--retry-ms", 1500,
+                    "--snapshot-wait-ms", 600, "--gap-ms", 5, "--max-packets", 3]
+            def drive(send, read):
+                send("a", packet(1, add(5)))
+                send("a", b"short")
+                while read()["event"] != "snapshot_required":
+                    pass
+                send("b", packet(3, cancel(5, 2)))
+                while True:
+                    row = read()
+                    if row["event"] == "status" and row["line_b_live"]:
+                        break
+                header = struct.pack(">8sIIIHHQ10sBBI", b"NXSBOOK1", 1, 0, 16, 1, 0, 3, SESSION, 1, 0, 1)
+                data = header + struct.pack(">QIIBBIH", 5, 100, 10, 1, 0, 0, 0)
+                staged = snap.with_suffix(".new")
+                staged.write_bytes(data + checksum(data))
+                staged.replace(snap)
+            rows, _ = self.interact(opts, drive, streaming=True)
+            summary = rows[-1]
+            self.assertEqual((summary["requests"], summary["restored_snapshots"], summary["next_sequence"],
+                              summary["books"][0]["bid"]["quantity"]), (0, 1, 4, 8))
+
     def test_unknown_loss_requires_new_checkpoint_generation(self):
         header = struct.pack(">8sIIIHHQ10sBBI", b"NXSBOOK1", 1, 0, 16, 1, 0, 3, SESSION, 1, 0, 1)
         record = struct.pack(">QIIBBIH", 5, 100, 10, 1, 0, 0, 0)

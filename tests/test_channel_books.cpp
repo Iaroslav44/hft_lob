@@ -148,6 +148,8 @@ void snapshot_subscription_boundary() {
     feed.restore(correct, now);
     check(feed.valid() && books.next_sequence() == 4 && books.book(2).contains_id(11),
           "Checkpoint did not apply its pending suffix");
+    check(!correct.valid() && correct.next_sequence() == 1 && correct.book(2).size() == 0,
+          "Checkpoint swap left an unusable retired book");
 }
 }  // namespace
 

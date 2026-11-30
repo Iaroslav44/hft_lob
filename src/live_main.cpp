@@ -16,6 +16,7 @@
 #include <system_error>
 
 #include "nexus/md/channel_report.h"
+#include "nexus/net/udp_receive_batch.h"
 #include "nexus/replay/dual_feed.h"
 
 namespace {
@@ -155,53 +156,27 @@ public:
     }
 };
 
-// recvmmsg requires a contiguous array of mmsghdr. The payloads and ancillary
-// buffers stay at fixed addresses even when the active socket changes.
-class ReceiveBatch {
-    struct Slot {
-        std::array<std::uint8_t, nexus::replay::kMaxDatagramBytes> bytes;
-        alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(std::uint32_t))> control;
-        iovec iov{};
-    };
-    std::vector<Slot> slots_;
-    std::vector<mmsghdr> messages_;
-public:
-    explicit ReceiveBatch(unsigned limit) : slots_(limit), messages_(limit) {
-        for (unsigned i = 0; i < limit; ++i) {
-            auto& slot = slots_[i];
-            auto& header = messages_[i].msg_hdr;
-            slot.iov = {slot.bytes.data(), slot.bytes.size()};
-            header.msg_iov = &slot.iov;
-            header.msg_iovlen = 1;
-            header.msg_control = slot.control.data();
-        }
+using ReceiveBatch = nexus::net::UdpReceiveBatch<CMSG_SPACE(sizeof(std::uint32_t))>;
+
+unsigned receive(ReceiveBatch& batch, const Socket& socket, unsigned limit, bool recovery) {
+    const int n = batch.read(socket.fd, limit);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+    if (recovery && n < 0 && (errno == ECONNREFUSED || errno == EHOSTUNREACH || errno == ENETUNREACH))
+        return 0;
+    checked(n, "receive UDP batch");
+    return static_cast<unsigned>(n);
+}
+
+std::span<const std::uint8_t> payload(ReceiveBatch& batch, Socket& socket, unsigned i) {
+    auto& h = batch.header(i);
+    if (h.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) throw std::runtime_error("Truncated UDP receive");
+    for (auto* c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c)) {
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SO_RXQ_OVFL &&
+            c->cmsg_len >= CMSG_LEN(sizeof(socket.drops)))
+            std::memcpy(&socket.drops, CMSG_DATA(c), sizeof(socket.drops));
     }
-    unsigned read(const Socket& sock, unsigned limit, bool recovery) {
-        for (unsigned i = 0; i < limit; ++i) {
-            messages_[i].msg_hdr.msg_controllen = slots_[i].control.size();
-            messages_[i].msg_hdr.msg_flags = 0;
-        }
-        int n;
-        if (slots_.size() == 1) {
-            const auto length = ::recvmsg(sock.fd, &messages_[0].msg_hdr, MSG_DONTWAIT);
-            if (length < 0) n = -1;
-            else { messages_[0].msg_len = static_cast<unsigned>(length); n = 1; }
-        } else n = ::recvmmsg(sock.fd, messages_.data(), limit, MSG_DONTWAIT, nullptr);
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
-        if (recovery && n < 0 && (errno == ECONNREFUSED || errno == EHOSTUNREACH || errno == ENETUNREACH))
-            return 0;
-        checked(n, "recvmmsg");
-        return static_cast<unsigned>(n);
-    }
-    std::span<const std::uint8_t> payload(Socket& sock, unsigned i) {
-        auto& h = messages_[i].msg_hdr;
-        if (h.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) throw std::runtime_error("Truncated UDP receive");
-        for (auto* c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c))
-            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SO_RXQ_OVFL &&
-                c->cmsg_len >= CMSG_LEN(sizeof(sock.drops))) std::memcpy(&sock.drops, CMSG_DATA(c), sizeof(sock.drops));
-        return std::span(slots_[i].bytes).first(messages_[i].msg_len);
-    }
-};
+    return batch.payload(i);
+}
 
 // Only valid, non-regressing exchange frontiers refresh a line. A backlog of
 // old duplicates cannot keep a dead primary apparently up.
@@ -254,6 +229,7 @@ struct Recovery {
     Clock::time_point handoff_deadline;
     std::uint64_t requests{}, ignored{}, installed{};
     std::optional<hft::MoldRequest> outstanding;
+    std::uint64_t request_cursor{};
     unsigned attempts{};
     std::future<std::unique_ptr<hft::ChannelBooks>> checkpoint;
     std::uint64_t episode{}, checkpoint_episode{}, checkpoint_loss{};
@@ -292,8 +268,9 @@ struct Recovery {
         feed.wait_for_reply(now + milliseconds(1));
         return true;
     }
-    bool accepts(std::span<const std::uint8_t> bytes) const noexcept {
-        if (!outstanding || bytes.size() < nexus::replay::kMoldHeaderBytes) return false;
+    bool accepts(std::span<const std::uint8_t> bytes, const hft::DualFeed& feed) const noexcept {
+        if (!outstanding || episode != feed.stats().gaps || !feed.waiting() ||
+            bytes.size() < nexus::replay::kMoldHeaderBytes) return false;
         const auto* p = reinterpret_cast<const char*>(bytes.data());
         const auto count = hft::load_be<std::uint16_t>(p + 18);
         return !std::memcmp(p, outstanding->session.data(), outstanding->session.size()) &&
@@ -301,11 +278,11 @@ struct Recovery {
                count && count != nexus::replay::kEndSessionCount && count <= outstanding->count;
     }
     void service(hft::DualFeed& feed, Socket& socket, const Options& opts, Clock::time_point now) {
-        if (!feed.waiting()) { outstanding.reset(); attempts = 0; return; }
         const auto gap = feed.stats().gaps;
         if (gap != episode) {
             episode = gap;
             outstanding.reset();
+            request_cursor = 0;
             attempts = 0;
             snapshots_used = fresh_handoff = false;
         }
@@ -322,19 +299,23 @@ struct Recovery {
             } else feed.wait_for_reply(now + milliseconds(1));
             return;
         }
-        const auto range = feed.missing_range();
         // A short reply may fill only part of a request. Ask for the next
         // missing sequence immediately and give it a fresh retry budget.
-        const bool advanced = outstanding && range && outstanding->first != range->first;
-        if (advanced) { outstanding.reset(); attempts = 0; }
+        const bool advanced = request_cursor && request_cursor != feed.next_sequence();
+        if (advanced) { outstanding.reset(); request_cursor = 0; attempts = 0; }
         if (!advanced && !feed.expired(now)) return;
-        if (range && socket.fd >= 0 && attempts < opts.attempts) {
-            if (socket.request(*range)) { outstanding = range; ++requests; }
-            ++attempts;
-            feed.wait_for_reply(now + milliseconds(opts.retry_ms));
-            return;
+        if (!fresh_handoff) {
+            if (socket.fd >= 0 && attempts < opts.attempts) {
+                if (const auto range = feed.missing_range()) {
+                    request_cursor = range->first;
+                    if (socket.request(*range)) { outstanding = range; ++requests; }
+                    ++attempts;
+                    feed.wait_for_reply(now + milliseconds(opts.retry_ms));
+                    return;
+                }
+            }
+            if (consume_file(feed, opts.batch, now)) return;
         }
-        if (consume_file(feed, opts.batch, now)) return;
         if (feed.unknown_loss() && checkpoint_loss != feed.loss_generation()) snapshots_used = false;
         if (!opts.recovery_snapshots.empty() && !snapshots_used) {
             const auto generation = generations(opts);
@@ -344,6 +325,8 @@ struct Recovery {
                     fresh_handoff = true;
                     checkpoint_loss = feed.loss_generation();
                     handoff_deadline = now + milliseconds(opts.snapshot_wait_ms);
+                    outstanding.reset();
+                    request_cursor = 0;
                     feed.hold_for_checkpoint();
                     // A provider must acquire its image after receiving this
                     // request. Replacing the files publishes the complete spin.
@@ -391,6 +374,7 @@ int run(Options opts) {
     if (opts.server) sockets[2].connect_recovery(*opts.server);
     std::array<pollfd, 3> pollers{};
     for (unsigned i = 0; i < pollers.size(); ++i) pollers[i] = {sockets[i].fd, POLLIN, 0};
+    const unsigned poll_count = opts.server ? 3 : (opts.b ? 2 : 1);
     ReceiveBatch batch(opts.batch);
     std::array<LineHealth, 2> lines{};
     const auto heartbeat = milliseconds(std::min(opts.heartbeat_ms, opts.idle_ms));
@@ -408,10 +392,11 @@ int run(Options opts) {
     std::uint64_t received = 0;
     auto last = Clock::now();
     unsigned rotation{};
-    std::optional<std::array<bool, 3>> previous;
+    std::optional<std::array<bool, 4>> previous;
     const auto notify = [&](Clock::time_point now) {
         if (!opts.event_quotes) return;
-        const std::array status{lines[0].live(now, heartbeat), lines[1].live(now, heartbeat), feed.valid()};
+        const std::array status{lines[0].live(now, heartbeat), lines[1].live(now, heartbeat),
+                                feed.valid(), books.ended()};
         if (status != previous) {
             std::cout << "{\"event\":\"status\",\"next_sequence\":" << books.next_sequence()
                       << ",\"line_a_live\":" << std::boolalpha << status[0]
@@ -448,25 +433,30 @@ int run(Options opts) {
             auto now = Clock::now();
             const bool limit = opts.limit && received >= opts.limit;
             reason = "recovery_failed";
-            repair.service(feed, sockets[2], opts, now);
+            if (feed.waiting()) repair.service(feed, sockets[2], opts, now);
             notify(now);
             if (books.ended()) { reason = "end_session"; break; }
             if (limit && !feed.waiting()) { reason = "packet_limit"; break; }
             const auto idle = last + milliseconds(opts.idle_ms);
             if (!feed.waiting() && now >= idle) { reason = "idle_timeout"; break; }
             auto end = feed.deadline().value_or(idle);
-            if (!feed.waiting()) end = idle;
             for (const auto& line : lines)
                 if (line.live(now, heartbeat)) end = std::min(end, *line.last + heartbeat);
             const auto ms = ceil<milliseconds>(end - now).count();
             for (unsigned i = 0; i < 2; ++i) pollers[i].fd = limit ? -1 : sockets[i].fd;
             reason = "receive_error";
-            int ready = ::poll(pollers.data(), pollers.size(), static_cast<int>(std::clamp<std::int64_t>(ms, 0, INT_MAX)));
+            const int ready = ::poll(pollers.data(), poll_count, static_cast<int>(std::clamp<std::int64_t>(ms, 0, INT_MAX)));
             if (ready < 0 && errno == EINTR) continue;
             checked(ready, "poll");
-            for (unsigned turn = 0; turn < pollers.size() && !books.ended(); ++turn) {
-                const unsigned i = (rotation + turn) % pollers.size();
+            unsigned next = rotation;
+            for (int remaining = ready; remaining && !books.ended();) {
+                const unsigned i = next;
+                if (++next == poll_count) next = 0;
                 if (!pollers[i].revents) continue;
+                // Start the next pass after the first ready socket. Disabled
+                // and idle sockets cannot bias priority towards line A.
+                if (remaining == ready) rotation = next;
+                --remaining;
                 if (pollers[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                     if (i != 2) throw std::runtime_error("UDP receive socket failed");
                     int error = 0;
@@ -477,17 +467,17 @@ int run(Options opts) {
                 unsigned budget = opts.batch;
                 if (i != 2 && opts.limit) budget = std::min<std::uint64_t>(budget, opts.limit - received);
                 if (!budget) continue;
-                const auto n = batch.read(sockets[i], budget, i == 2);
+                const auto n = receive(batch, sockets[i], budget, i == 2);
                 for (unsigned k = 0; k < n && !books.ended(); ++k) {
                     now = Clock::now();
                     reason = "recovery_failed";
                     if (feed.expired(now)) repair.service(feed, sockets[2], opts, now);
                     if (books.ended()) break;
                     const auto drops = sockets[i].drops;
-                    const auto bytes = batch.payload(sockets[i], k);
+                    const auto bytes = payload(batch, sockets[i], k);
                     const auto source = static_cast<hft::FeedLine>(i);
                     if (i == 2) {
-                        if (!feed.waiting() || !repair.accepts(bytes)) { ++repair.ignored; continue; }
+                        if (!repair.accepts(bytes, feed)) { ++repair.ignored; continue; }
                         feed.push(source, bytes, now);
                     } else {
                         ++received;
@@ -500,7 +490,6 @@ int run(Options opts) {
                     notify(now);
                 }
             }
-            rotation = (rotation + 1) % pollers.size();
         }
         if (!received) throw std::runtime_error("No datagrams before idle timeout");
     } catch (...) {
