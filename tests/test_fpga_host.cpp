@@ -1,4 +1,5 @@
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
@@ -48,6 +49,16 @@ void test_descriptor_owner() {
     char byte{};
     CHECK(bridge.read_fpga(0, &byte, 1) == 0);
     CHECK(bridge.write_fpga(0, &byte, 1) == 1);
+    errno = 0;
+    CHECK(bridge.read_fpga(0, nullptr, 1) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(bridge.write_fpga(0, nullptr, 1) == -1 && errno == EINVAL);
+
+    nexus::hw::XdmaBridge missing("", "");
+    errno = 0;
+    CHECK(missing.read_fpga(0, &byte, 1) == -1 && errno == EBADF);
+    errno = 0;
+    CHECK(missing.write_fpga(0, &byte, 1) == -1 && errno == EBADF);
 }
 
 }  // namespace
