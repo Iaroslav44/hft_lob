@@ -240,7 +240,9 @@ endmodule
 // A skip is a count of source messages, including empty and non-Add blocks.
 module moldudp64_record_retire #(
     parameter integer EVENT_VERSION = 1,
-    localparam integer RECORD_BITS = EVENT_VERSION == 2 ? 320 : 256
+    parameter bit PARALLEL_RECORD = 0,
+    localparam integer RECORD_BITS = EVENT_VERSION == 2 ? 320 : 256,
+    localparam integer OUTPUT_BITS = PARALLEL_RECORD ? RECORD_BITS : 64
 ) (
     input wire clk, rst_n, start,
     input wire [79:0] start_session,
@@ -251,8 +253,8 @@ module moldudp64_record_retire #(
     output wire [15:0] record_index,
     input wire [RECORD_BITS-1:0] record_data,
     input wire [15:0] record_offset,
-    output wire [63:0] m_axis_tdata,
-    output wire [7:0] m_axis_tkeep,
+    output wire [OUTPUT_BITS-1:0] m_axis_tdata,
+    output wire [OUTPUT_BITS/8-1:0] m_axis_tkeep,
     output wire m_axis_tvalid, m_axis_tlast,
     input wire m_axis_tready,
     output wire [79:0] m_order_session,
@@ -279,14 +281,22 @@ module moldudp64_record_retire #(
     assign retired = m_completion_valid && m_completion_ready;
     assign record_read = (ready && start && start_records != 0) || (next_record && more_records);
     assign record_index = ready ? 16'd0 : index_q + 16'd1;
-    wire [63:0] record_word = record_data[beat*64 +: 64];
     // V2 stores the message position relative to the committed suffix.
     wire [15:0] committed_offset = record_offset - skip;
-    assign m_axis_tdata = EVENT_VERSION == 2 && beat == 4 ?
-                          {16'd0, committed_offset, record_word[31:0]} : record_word;
-    assign m_axis_tkeep = 8'hff;
+    if (PARALLEL_RECORD) begin : native_record
+        // An on-chip consumer takes the bank word in one transfer.
+        if (EVENT_VERSION == 2)
+            assign m_axis_tdata = {16'd0, committed_offset, record_data[287:0]};
+        else
+            assign m_axis_tdata = record_data;
+    end else begin : serial_record
+        wire [63:0] record_word = record_data[beat*64 +: 64];
+        assign m_axis_tdata = EVENT_VERSION == 2 && beat == 4 ?
+                              {16'd0, committed_offset, record_word[31:0]} : record_word;
+    end
+    assign m_axis_tkeep = {OUTPUT_BITS/8{1'b1}};
     assign m_axis_tvalid = rst_n && state == DATA && !skip_record;
-    assign m_axis_tlast = beat == RECORD_BITS/64 - 1;
+    assign m_axis_tlast = PARALLEL_RECORD || beat == RECORD_BITS/64 - 1;
     assign m_order_session = m_completion_session;
     assign m_order_sequence = first + {48'd0, record_offset};
     assign m_order_packet_last = record_offset + 16'd1 == message_count;

@@ -11,11 +11,13 @@ foreach nexus_source {
     nexus_mold_ingress.sv
     nexus_streaming_mold_ingress.sv
     nexus_ab_mold_ingress.sv
+    market_data/nexus_itch_book.sv
+    nexus_ab_book_top.sv
 } {
     read_verilog -sv [file join $nexus_rtl_root $nexus_source]
 }
 
-# The parent project instantiates nexus_mold_ingress inside its board shell.
+# The parent project selects its ingress or book top inside the board shell.
 # Do not override the parent's top, part, clocks, pin constraints or reset policy.
 unset nexus_source
 unset nexus_rtl_root

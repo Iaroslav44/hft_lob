@@ -205,6 +205,19 @@ def main():
                 f"synth {mapping}; check -assert; stat; log {marker}"
             )
             check(f"synthesise {profile}", [yosys, "-p", script], f"{profile}.synth.log", marker)
+        if "nexus_itch_book" in modules:
+            # Check memory mapping separately from the generic gate-level netlist.
+            marker = "RTL_BRAM_PASS: nexus_itch_book"
+            script = (
+                f"read_verilog -sv {read_sources}; "
+                "synth_xilinx -family xcup -top nexus_itch_book -run begin:map_ffram; "
+                "select -assert-any t:RAMB* c:*level_ram* %i; "
+                "select -assert-any t:RAMB* c:*orders?0?.ram* %i; "
+                "select -assert-any t:RAMB* c:*orders?1?.ram* %i; "
+                f"stat; log {marker}"
+            )
+            check("map book storage to UltraScale+ block RAM", [yosys, "-p", script],
+                  "nexus_itch_book.bram.log", marker)
 
     changed = [
         str(path) for path in tracked_sources

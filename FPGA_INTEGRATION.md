@@ -25,6 +25,7 @@ flowchart LR
 | Boundary | Implementation in this repository | Enclosing-system responsibility |
 |---|---|---|
 | Market data | `nexus_mold_ingress.sv`, bounded packet validation, session/sequence gate and ITCH A normalization | Ethernet/FCS, IP and UDP checksums, UDP payload extraction, feed serialization, buffering and packet-loss reporting |
+| Hardware book | `nexus_ab_book_top` consumes A/B MoldUDP64 and publishes packet-committed bid, ask and sizes for one ITCH stock locate | Trusted empty baseline, replay after terminal faults, current-quote qualification and any host transport |
 | TCP/IP | `integration/nexus_tcp_ip_stack.cpp` connects Ethernet admission, ARP, IPv4, ICMP Echo, the ETH TCP engine and a 64-session table | MAC/PHY, RX/TX memory, TCP application and reset coordination |
 | Encryption | `hls/security/nexus_aes256_gcm_encrypt.cpp` calls Vitis Security | Keys, unique IVs, record lengths, traffic policy and authenticated decryption if required |
 | Host events | `hw/fpga_event.h`, packet completion ABI and `FpgaBookSource` apply completed Add Order batches to the host book | Descriptor queues, buffer ownership, memory mapping and driver-specific synchronization |
@@ -33,7 +34,9 @@ flowchart LR
 The old XOR `aes_gcm_offload`, stream-loopback `tcp_toe_wrapper` and constant-output
 `tcp_rto_heap` have been removed. Their names are not retained as misleading
 compatibility wrappers. `nexus_network_stack_top` remains a legacy loopback test
-fixture; the reusable market-data entry point is **`nexus_mold_ingress`**.
+fixture. Select `nexus_mold_ingress` for the original Add Order interface or
+`nexus_ab_book_top` for on-chip quotes. The latter is exposed by the FuseSoC
+`redundant_book` target. See the [hardware book interface](docs/FPGA_ORDER_BOOK.md).
 
 ## Integrated TCP/IP endpoint
 

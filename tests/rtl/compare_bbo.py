@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Replay raw A/B datagrams through the RTL book and compare each quote with hft_replay."""
+
+import argparse
+import json
+from pathlib import Path
+import random
+import statistics
+import sys
+
+from compare_capture import run
+from run_tests import REPOSITORY, compiler_arguments, resolve_tool
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from test_replay import add, cancel, capture, common, delete, execute, packet, replace
+
+
+def host(directory, reference, packets, recovery=(), fault=False):
+    source = directory / "reference.mold"
+    source.write_bytes(capture(*packets))
+    command = [reference, "--input", source, "--locate", "1", "--base-price", "100",
+               "--capacity", "128", "--start-sequence", "1"]
+    if recovery:
+        repair = directory / "recovery.mold"
+        repair.write_bytes(capture(*recovery))
+        command += ["--recovery", repair]
+    log = directory / "reference.log"
+    run(command, log, expected_error="Invalid ITCH message or book transition" if fault else None)
+    rows = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
+    if fault and (rows[-1]["event"] != "error" or rows[-1]["next_sequence"] != 2
+                  or rows[-1]["valid"] or rows[-1]["bid"] != rows[1]["bid"]):
+        raise AssertionError("C++ replay did not reject the invalid packet atomically")
+    return [(row["session"], 1, row["next_sequence"], row["bid"], row["ask"])
+            for row in rows if row["event"] in ("packet", "heartbeat")]
+
+
+class Schedule:
+    def __init__(self):
+        self.datagrams = []
+        self.commands = ["config 1"]
+
+    def send(self, data, port=0):
+        self.datagrams.append(data)
+        self.step("packet", port)
+
+    def step(self, command, value):
+        self.commands.append(f"{command} {value}")
+
+    def simulate(self, directory, simulator, expected, current_at=None):
+        source = directory / "wire.mold"
+        schedule = directory / "schedule.txt"
+        trace = directory / "trace.txt"
+        source.write_bytes(capture(*self.datagrams))
+        schedule.write_text("\n".join(self.commands) + "\n")
+        log = run([*simulator, f"+CAPTURE={source}", f"+SCHEDULE={schedule}", f"+TRACE={trace}"],
+                  directory / "simulation.log")
+        if "BBO_DRIVER_PASS" not in log:
+            raise AssertionError(f"Incomplete simulation: {directory}")
+        actual = []
+        timestamps = {"first": [], "last": [], "offer": []}
+        for line in trace.read_text().splitlines():
+            kind, *value = line.split()
+            if kind in timestamps:
+                timestamps[kind].append(tuple(map(int, value)))
+            elif kind == "bbo":
+                session, locate, cursor, *sides, current = value
+                if current not in ("0", "1"):
+                    raise ValueError(f"Unknown freshness bit: {line}")
+                if current_at and len(actual) in current_at and int(current) != current_at[len(actual)]:
+                    raise AssertionError(f"{directory.name}: wrong freshness at quote {len(actual)}")
+                def quote(valid, price, qty):
+                    if valid not in ("0", "1"):
+                        raise ValueError(f"Unknown validity bit: {line}")
+                    if valid == "0" and (int(price) or int(qty)):
+                        raise AssertionError(f"Nonzero empty side: {line}")
+                    return {"price": int(price), "quantity": int(qty)} if valid == "1" else None
+                actual.append((session, int(locate), int(cursor), quote(*sides[:3]), quote(*sides[3:])))
+            else:
+                raise ValueError(f"Unexpected trace record: {line}")
+        if len(actual) != len(expected):
+            raise AssertionError(f"{directory.name}: expected {len(expected)} quotes, got {len(actual)}")
+        for i, (got, want) in enumerate(zip(actual, expected)):
+            if got != want:
+                raise AssertionError(f"{directory.name} quote {i}: RTL {got}, C++ {want}")
+        return timestamps
+
+
+def lifecycle(directory, reference, simulator):
+    def other(msg):
+        return msg[:1] + b"\x00\x02" + msg[3:]
+
+    maximum = (1 << 32) - 1
+    opening = packet(1, add(0, maximum), add(1, maximum, attributed=True),
+                     add(2, 11, 300, False), other(add(0, 9, 305)))
+    second = packet(5, execute(0, 5), add(3, 4, 355))
+    priced = execute(2, 2, with_price=True)
+    third = packet(7, delete(3), priced)
+    overlap = packet(8, priced, replace(1, 10, 12, 130))
+    heartbeat = packet(10)
+    repair = packet(10, delete(10))
+    ahead = packet(11, cancel(0, maximum - 5), delete(2))
+    good = packet(13, add(4, 3, 312), delete(4))
+    # The first Add is complete before the truncated Delete is detected at TLAST.
+    damaged = good[:-1]
+    administrative = packet(15, common("S", 0) + b"O", other(delete(88)))
+    final = packet(17)
+    expected = host(directory, reference,
+                    [opening, opening, second, third, overlap, heartbeat, ahead, good, administrative, final],
+                    recovery=[repair])
+    s = Schedule()
+    s.step("ready", 0)
+    s.send(opening)
+    s.step("hold", 5)
+    s.step("fresh", 1)
+    s.send(opening, 1)
+    s.send(second)
+    s.step("hold", 5)
+    s.step("fresh", 0)
+    s.step("ready", 1)
+    s.step("drain", 2)
+    s.step("settle", 7)
+    for i, data in enumerate([third, overlap, heartbeat], 3):
+        s.send(data)
+        s.step("drain", i)
+    s.send(ahead)
+    s.step("gap", 10)
+    s.send(repair, 1)
+    s.step("drain", 7)
+    s.step("settle", 13)
+    s.send(damaged)
+    s.step("gap", 13)
+    s.send(good, 1)
+    s.step("drain", 8)
+    s.send(administrative)
+    s.step("drain", 9)
+    s.send(final)
+    s.step("drain", 10)
+    s.step("settle", 17)
+    # The repair quote is historical until the previously buffered suffix retires.
+    s.simulate(directory, simulator, expected, current_at={0: 0, 5: 0, 6: 1})
+
+
+def fault_and_rebuild(directory, reference, simulator):
+    opening = packet(1, add(5, 12, 105))
+    invalid = packet(2, add(6, 9, 300), delete(999))
+    repaired = packet(2, add(6, 9, 300), delete(5))
+    before = directory / "before"
+    before.mkdir(exist_ok=True)
+    expected = host(before, reference, [opening, invalid], fault=True)
+    expected += host(directory, reference, [packet(1), opening, repaired])
+    s = Schedule()
+    s.step("ready", 0)
+    s.send(opening)
+    s.step("hold", 2)
+    s.send(invalid)
+    s.step("fault_at", 3)
+    s.step("hold", 2)
+    s.step("fresh", 0)
+    s.step("ready", 1)
+    s.step("drain", 1)
+    s.send(packet(4, add(7, 5, 120)))
+    s.step("fault", 2)
+    s.step("baseline", 0)
+    s.step("config", 2)
+    s.send(repaired)
+    s.step("unarmed", 2)
+    s.step("baseline", 1)
+    s.step("config", 1)
+    s.send(packet(1))
+    s.step("drain", 2)
+    s.send(opening)
+    s.send(repaired, 1)
+    s.step("drain", 4)
+    s.step("settle", 4)
+    s.simulate(directory, simulator, expected)
+
+
+def reset_during_packet(directory, reference, simulator):
+    s = Schedule()
+    s.step("ready", 0)
+    s.send(packet(1, add(7, 80, 310)))
+    s.step("hold", 2)
+    s.send(packet(2, add(11, 4, 110, buy=False), add(12, 9, 140), delete(7)), 1)
+    s.step("reset_at", 3)
+    s.step("ready", 1)
+    s.send(packet(1, add(9, 1, 350)))
+    s.step("unarmed", 1)
+
+    # Replay from the same cursor and reuse both committed and uncommitted IDs.
+    session = b"DEMO000002"
+    s.step("session", int.from_bytes(session, "big"))
+    s.step("config", 1)
+    replay = [packet(1, session=session),
+              packet(1, add(7, 3, 220, buy=False), add(11, 2, 135), session=session),
+              packet(3, delete(7), delete(11), session=session)]
+    for index, data in enumerate(replay):
+        s.send(data)
+        s.step("drain", index + 1)
+    s.step("settle", 5)
+    s.simulate(directory, simulator, host(directory, reference, replay),
+               current_at=dict.fromkeys(range(len(replay)), 1))
+
+
+def generated(directory, reference, simulator):
+    rng = random.Random(0x49544348)
+    quantities = {}
+    sequence = 1
+    s = Schedule()
+    # Orders 0..47 map to distinct sets in this profile. The generator tracks
+    # only remaining quantities to produce valid transitions; C++ computes BBO.
+    for _ in range(120):
+        messages = []
+        for _ in range(rng.randint(1, 6)):
+            free = sorted(set(range(48)) - quantities.keys())
+            kind = rng.choice("AAFECXDU") if free and quantities else ("A" if free else "D")
+            qty = rng.randrange(1, 1 << 32)
+            price = rng.choice([100, 355, 215, 250, rng.randint(100, 355)])
+            if kind in "AF":
+                order = rng.choice(free)
+                quantities[order] = qty
+                msg = add(order, qty, price, bool(rng.getrandbits(1)), kind == "F")
+            else:
+                order = rng.choice(sorted(quantities))
+                if kind == "U":
+                    new = rng.choice(free)
+                    del quantities[order]
+                    quantities[new] = qty
+                    msg = replace(order, new, qty, price)
+                elif kind == "D":
+                    del quantities[order]
+                    msg = delete(order)
+                else:
+                    removed = rng.choice([quantities[order], rng.randint(1, quantities[order])])
+                    quantities[order] -= removed
+                    if quantities[order] == 0:
+                        del quantities[order]
+                    msg = cancel(order, removed) if kind == "X" else execute(order, removed, kind == "C")
+            messages.append(msg)
+        s.send(packet(sequence, *messages), rng.randrange(2))
+        sequence += len(messages)
+    s.step("drain", len(s.datagrams))
+    s.step("settle", sequence)
+    s.simulate(directory, simulator, host(directory, reference, s.datagrams))
+
+
+def timing(directory, reference, simulator, per_packet, max_latency, max_interval):
+    s = Schedule()
+    sequence = 1
+    for _ in range(12):
+        s.send(packet(sequence, *(add(sequence + i, 20, 120) for i in range(per_packet))))
+        sequence += per_packet
+    s.step("drain", len(s.datagrams))
+    s.step("settle", sequence)
+    count = len(s.datagrams)
+    times = s.simulate(directory, simulator, host(directory, reference, s.datagrams),
+                       current_at=dict.fromkeys(range(count), 1))
+    if ([index for index, _ in times["first"]] != list(range(count)) or
+            [index for index, _ in times["last"]] != list(range(count)) or
+            [cursor for cursor, _ in times["offer"]] != list(range(1+per_packet, sequence+1, per_packet))):
+        raise AssertionError("Timing samples do not cover the complete capture")
+    starts = [cycle for _, cycle in times["first"]]
+    ends = [cycle for _, cycle in times["last"]]
+    offers = [cycle for _, cycle in times["offer"]]
+    spans = {"tlast_to_offer": [b-a for a, b in zip(ends, offers)],
+             "first_beat_interval": [b-a for a, b in zip(starts, starts[1:])],
+             "quote_interval": [b-a for a, b in zip(offers, offers[1:])]}
+    measurements = {}
+    for label, values in spans.items():
+        limit = max_latency if label == "tlast_to_offer" else max_interval
+        for sample, cycles in enumerate(values):
+            if not 1 <= cycles <= limit:
+                raise AssertionError(f"{directory.name} {label}[{sample}] took {cycles} cycles, "
+                                     f"expected 1..{limit}")
+        measurements[label] = {"min": min(values), "median": statistics.median(values), "max": max(values)}
+    return measurements
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reference", type=Path, required=True, help="path to hft_replay")
+    parser.add_argument("--build-dir", type=Path, required=True)
+    args = parser.parse_args()
+    output = args.build_dir.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    ivl = resolve_tool("IVERILOG", "iverilog", REPOSITORY / ".tools/iverilog/usr/bin/iverilog")
+    vvp = resolve_tool("VVP", "vvp", REPOSITORY / ".tools/iverilog/usr/bin/vvp")
+    rtl = REPOSITORY / "src/nexus/fpga"
+    binary = output / "bbo.vvp"
+    run([ivl, *compiler_arguments(ivl), "-g2012", "-Wall", "-s", "bbo_driver", "-o", binary,
+         *sorted(rtl.glob("*.sv")), *sorted((rtl / "market_data").glob("*.sv")),
+         Path(__file__).resolve().parent / "differential/bbo_driver.sv"], output / "compile.log")
+    simulator = [vvp, binary]
+    for scenario in (lifecycle, fault_and_rebuild, reset_during_packet, generated):
+        directory = output / scenario.__name__
+        directory.mkdir(exist_ok=True)
+        scenario(directory, args.reference.resolve(), simulator)
+        print(f"PASS {scenario.__name__}", flush=True)
+    measurements = {}
+    for per_packet, max_latency, max_interval in ((1, 6, 8), (4, 15, 22)):
+        directory = output / f"burst_{per_packet}"
+        directory.mkdir(exist_ok=True)
+        measurements[directory.name] = timing(directory, args.reference.resolve(), simulator,
+                                              per_packet, max_latency, max_interval)
+    (output / "timing.json").write_text(json.dumps(measurements, indent=2) + "\n")
+    print("PASS FPGA BBO timing (cycles):", json.dumps(measurements))
+
+
+if __name__ == "__main__":
+    main()

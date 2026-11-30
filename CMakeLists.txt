@@ -199,6 +199,11 @@ if(BUILD_TESTING)
       --reference "$<TARGET_FILE:hft_fpga_reference>" --redundant --check-boundaries
       --build-dir "${CMAKE_CURRENT_BINARY_DIR}/rtl-redundant-capture")
     set_tests_properties(hft_fpga_redundant_comparison PROPERTIES TIMEOUT 120)
+    add_test(NAME hft_fpga_hardware_bbo COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/rtl/compare_bbo.py"
+      --reference "$<TARGET_FILE:hft_replay>"
+      --build-dir "${CMAKE_CURRENT_BINARY_DIR}/rtl-bbo")
+    set_tests_properties(hft_fpga_hardware_bbo PROPERTIES TIMEOUT 120)
     foreach(ingress IN ITEMS streaming redundant)
       add_test(NAME hft_fpga_${ingress}_lifecycle COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/rtl/compare_capture.py"

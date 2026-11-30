@@ -7,6 +7,16 @@ parameters:
     paramtype: vlogparam
     default: 1
     description: Select 32-byte Add Order (1) or 40-byte ITCH lifecycle events (2)
+  ORDER_BITS:
+    datatype: int
+    paramtype: vlogparam
+    default: 8
+    description: Base-two logarithm of the on-chip order capacity
+  PRICE_BITS:
+    datatype: int
+    paramtype: vlogparam
+    default: 8
+    description: Base-two logarithm of the on-chip price window
 filesets:
   rtl:
     file_type: systemVerilogSource
@@ -17,6 +27,8 @@ filesets:
       - src/nexus/fpga/nexus_mold_ingress.sv
       - src/nexus/fpga/nexus_streaming_mold_ingress.sv
       - src/nexus/fpga/nexus_ab_mold_ingress.sv
+      - src/nexus/fpga/market_data/nexus_itch_book.sv
+      - src/nexus/fpga/nexus_ab_book_top.sv
 targets:
   default:
     filesets: [rtl]
@@ -40,3 +52,7 @@ targets:
     filesets: [rtl]
     toplevel: nexus_ab_mold_ingress
     parameters: [EVENT_VERSION=2]
+  redundant_book:
+    filesets: [rtl]
+    toplevel: nexus_ab_book_top
+    parameters: [ORDER_BITS, PRICE_BITS]

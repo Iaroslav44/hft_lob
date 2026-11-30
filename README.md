@@ -1,6 +1,6 @@
 # HFT Market Data Pipeline
 
-A C++20 market data project with ITCH order books, capture replay, redundant UDP feeds and an FPGA decoder for the displayed order lifecycle. The two-thread benchmark measures a separate synthetic Add Order workload. On Windows, build and run inside WSL Linux.
+A C++20 market data project with ITCH order books, capture replay, redundant UDP feeds and a single-instrument FPGA order book. The FPGA can publish best bid and ask directly from the two feeds. The two-thread benchmark measures a separate synthetic Add Order workload. On Windows, build and run inside WSL Linux.
 
 ## Repository layout
 
@@ -60,6 +60,7 @@ See [file format, checkpoints and recovery](docs/REPLAY.md) for replaying from a
 | [`hft_wire_probe`](docs/WIRE_PROBE.md) | Match the triggering A/B datagram's RX timestamp to the TX timestamp of the resulting quote reply |
 | [`udp_bursts.py`](benchmarks/udp_bursts.py) | Compare UDP batch sizes 1, 8 and 32 on loopback using quiet-line send-to-callback latency during bursts |
 | [Streaming and redundant FPGA ingress](docs/STREAMING_INGRESS.md) | Compare cycle latency with legacy ingress and exercise late frame errors, overlaps and output backpressure |
+| [Hardware order book](docs/FPGA_ORDER_BOOK.md) | Replay packet-committed FPGA best bids, asks and aggregate sizes against the C++ book |
 
 To measure how long an update on line B waits while line A delivers 32 duplicates
 per burst, run the following on Linux. The sender and publication callback use
@@ -178,6 +179,12 @@ and compare its cursor, BBO and FIFO with direct ITCH replay at each packet
 completion. Run `ctest --test-dir build-fpga -R lifecycle -V` for the two
 version 2 comparisons. See [packet completion and host ownership](docs/FPGA_COMPLETION.md)
 and [streaming ingress](docs/STREAMING_INGRESS.md).
+
+`nexus_ab_book_top` applies those lifecycle updates on the FPGA for one selected
+stock locate. Each confirmed quote carries both sides, their aggregate resting
+shares and the exclusive next message sequence. A shell can consume this output
+directly or send it to a CPU. See the [hardware order book](docs/FPGA_ORDER_BOOK.md)
+for capacity, freshness and replay requirements.
 
 The `nexus_tcp_ip_stack` HLS top connects Ethernet frame admission, ARP, IPv4,
 ICMP Echo, the ETH TCP engine and an internal 64-session table. It exposes real

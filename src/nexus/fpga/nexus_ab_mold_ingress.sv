@@ -9,7 +9,9 @@ module nexus_ab_mold_ingress #(
     // Enable only when the upstream shell independently verifies the Mold header.
     parameter bit TRUST_ABORT_HEADER = 0,
     parameter integer EVENT_VERSION = 1,
-    localparam integer RECORD_BITS = EVENT_VERSION == 2 ? 320 : 256
+    parameter bit PARALLEL_RECORD = 0,
+    localparam integer RECORD_BITS = EVENT_VERSION == 2 ? 320 : 256,
+    localparam integer OUTPUT_BITS = PARALLEL_RECORD ? RECORD_BITS : 64
 ) (
     input wire clk, rst_n,
     input wire [127:0] s_axis_tdata,
@@ -20,8 +22,8 @@ module nexus_ab_mold_ingress #(
     output wire cfg_ready,
     input wire [79:0] cfg_session,
     input wire [63:0] cfg_next_sequence,
-    output wire [63:0] m_axis_tdata,
-    output wire [7:0] m_axis_tkeep,
+    output wire [OUTPUT_BITS-1:0] m_axis_tdata,
+    output wire [OUTPUT_BITS/8-1:0] m_axis_tkeep,
     output wire m_axis_tvalid, m_axis_tlast,
     input wire m_axis_tready,
     output wire [79:0] m_order_session,
@@ -155,7 +157,7 @@ module nexus_ab_mold_ingress #(
     end
 
     wire [63:0] prefix = next_sequence - seq[choice];
-    moldudp64_record_retire #(.EVENT_VERSION(EVENT_VERSION)) output_stage (
+    moldudp64_record_retire #(.EVENT_VERSION(EVENT_VERSION), .PARALLEL_RECORD(PARALLEL_RECORD)) output_stage (
         .start_session(session), .start_sequence(seq[choice]), .start_count(count[choice]),
         .start_records(records[choice]), .start_skip(prefix[15:0]),
         .record_data(data[owner]), .record_offset(offset[owner]), .*
