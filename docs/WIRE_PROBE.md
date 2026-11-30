@@ -36,6 +36,12 @@ monotonic host clock. The five-second watchdog detects missing quote changes
 or TX notifications. Missing selected timestamps and backwards clock steps
 fail the run.
 
+The probe drains at most eight RX packets and eight TX timestamps per ready
+socket and rotates the first line. Each datagram retains its own timestamp,
+peer and ancillary data. On a 96-quote WSL loopback burst, three traced runs
+each used 13 polls and 24 receive calls, down from 192 of each with the
+one-message receive loop. All 96 replies and TX IDs matched in every run.
+
 For a local smoke test using Linux software timestamps, run the following from the repository root. It checks every quote, sequence and TX ID using real UDP loopback.
 
 ```sh

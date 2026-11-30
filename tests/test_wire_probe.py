@@ -76,6 +76,30 @@ def check_unknown_loss(program):
                 probe.kill()
 
 
+def check_burst(program, count=64):
+    command = [program, "lo", "127.0.0.1", "0", "1", "0", str(count), str(count), "--software"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as probe:
+        try:
+            peer = ("127.0.0.1", int(probe.stderr.readline().split()[-1]))
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                client.settimeout(5)
+                for seq in range(1, count + 1):
+                    client.sendto(packet(seq, add(seq, quantity=1)), peer)
+                for seq in range(1, count + 1):
+                    data, address = client.recvfrom(512)
+                    assert address == peer and struct.unpack(">10sQBIQIQ", data) == (SESSION, seq + 1, 1, 100, seq, 0, 0)
+            output, errors = probe.communicate(timeout=5)
+            assert probe.returncode == 0, errors
+            rows = list(csv.DictReader(io.StringIO(output)))
+            assert len(rows) == count
+            for seq, row in enumerate(rows, 1):
+                assert int(row["next_sequence"]) == seq + 1 and int(row["tx_id"]) == seq - 1
+                assert 0 < int(row["rx_ns"]) <= int(row["tx_ns"])
+        finally:
+            if probe.poll() is None:
+                probe.kill()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--program", required=True)
@@ -115,6 +139,7 @@ def main():
                 probe.kill()
     check_alternate_line(args.program)
     check_unknown_loss(args.program)
+    check_burst(args.program)
 
 
 if __name__ == "__main__":

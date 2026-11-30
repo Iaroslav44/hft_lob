@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -23,6 +22,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "nexus/md/channel_report.h"
+#include "nexus/net/udp_receive_batch.h"
 #include "nexus/replay/dual_feed.h"
 
 namespace {
@@ -33,14 +34,6 @@ constexpr std::string_view usage =
 
 void check(int rc, const char* operation) {
     if (rc < 0) throw std::system_error(errno, std::generic_category(), operation);
-}
-
-template<class T>
-T number(std::string_view text) {
-    T value{};
-    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (ec != std::errc{} || end != text.data() + text.size()) throw std::invalid_argument("Invalid integer");
-    return value;
 }
 
 struct Socket {
@@ -142,7 +135,7 @@ int run(int argc, char** argv) {
     if (argc < 8) throw std::invalid_argument(std::string(usage));
     int arg = 8;
     std::uint64_t first = 1;
-    if (arg < argc && !std::string_view(argv[arg]).starts_with("--")) first = number<std::uint64_t>(argv[arg++]);
+    if (arg < argc && !std::string_view(argv[arg]).starts_with("--")) first = hft::channel_number<std::uint64_t>(argv[arg++]);
     bool software = false;
     std::optional<std::uint16_t> port_b;
     unsigned gap_ms = 50, window = 32;
@@ -150,17 +143,17 @@ int run(int argc, char** argv) {
         const std::string_view key = argv[arg++];
         if (key == "--software") software = true;
         else if (arg == argc) throw std::invalid_argument(std::string(usage));
-        else if (key == "--line-b-port") port_b = number<std::uint16_t>(argv[arg++]);
-        else if (key == "--gap-ms") gap_ms = number<unsigned>(argv[arg++]);
-        else if (key == "--window") window = number<unsigned>(argv[arg++]);
+        else if (key == "--line-b-port") port_b = hft::channel_number<std::uint16_t>(argv[arg++]);
+        else if (key == "--gap-ms") gap_ms = hft::channel_number<unsigned>(argv[arg++]);
+        else if (key == "--window") window = hft::channel_number<unsigned>(argv[arg++]);
         else throw std::invalid_argument(std::string(usage));
     }
     if (std::strlen(argv[1]) >= IFNAMSIZ || !if_nametoindex(argv[1]))
         throw std::invalid_argument("Unknown network interface");
-    const auto port = number<std::uint16_t>(argv[3]);
-    const auto locate = number<std::uint16_t>(argv[4]);
-    const std::array config{hft::BookConfig{locate, number<std::uint32_t>(argv[5]), number<std::uint32_t>(argv[6])}};
-    const auto count = number<std::uint32_t>(argv[7]);
+    const auto port = hft::channel_number<std::uint16_t>(argv[3]);
+    const auto locate = hft::channel_number<std::uint16_t>(argv[4]);
+    const std::array config{hft::BookConfig{locate, hft::channel_number<std::uint32_t>(argv[5]), hft::channel_number<std::uint32_t>(argv[6])}};
+    const auto count = hft::channel_number<std::uint32_t>(argv[7]);
     if (count == 0) throw std::invalid_argument("Sample count must be positive");
     hft::ChannelBooks books(config, first);
     Publication publication;
@@ -180,40 +173,13 @@ int run(int argc, char** argv) {
         std::cerr << (i == 0 ? "Listening on port " : "Line B on port ") << bound << '\n';
     }
 
-    std::array<std::uint8_t, 65536> bytes{};
+    constexpr unsigned budget = 8;
+    nexus::net::UdpReceiveBatch<512, true> batch(budget);
     std::uint32_t sent = 0, finished = 0;
     auto deadline = Clock::now() + std::chrono::seconds(5);
-    unsigned preferred = 0;
-    while (finished < count) {
-        const auto now = Clock::now();
-        if (feed.expired(now)) feed.require_complete();
-        if (now >= deadline) throw std::runtime_error("Timed out waiting for a changed quote or its TX timestamp");
-        const auto until = std::min(deadline, feed.deadline().value_or(deadline));
-        const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - now).count();
-        const auto events = static_cast<short>(sent < count ? POLLIN : 0);
-        std::array<pollfd, 2> pollers{{{sockets[0].fd, events, 0}, {sockets[1].fd, events, 0}}};
-        const auto rc = poll(pollers.data(), lines, static_cast<int>(left));
-        if (rc < 0 && errno == EINTR) continue;
-        check(rc, "poll");
-        if (!rc) continue;
-        const unsigned line = pollers[preferred].revents ? preferred : 1 - preferred;
-        preferred = lines == 2 ? 1 - line : 0;
+    const auto process = [&](unsigned line, bool tx, unsigned index) {
         auto& sock = sockets[line];
-        if (pollers[line].revents & (POLLNVAL | POLLHUP)) throw std::runtime_error("Probe socket unavailable");
-        const bool tx = pollers[line].revents & POLLERR;
-        alignas(cmsghdr) char control[512]{};
-        sockaddr_in peer{};
-        iovec io{bytes.data(), bytes.size()};
-        msghdr msg{};
-        msg.msg_name = &peer;
-        msg.msg_namelen = sizeof(peer);
-        msg.msg_iov = &io;
-        msg.msg_iovlen = 1;
-        msg.msg_control = control;
-        msg.msg_controllen = sizeof(control);
-        const auto n = recvmsg(sock.fd, &msg, tx ? MSG_ERRQUEUE : 0);
-        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        check(static_cast<int>(n), "recvmsg");
+        auto& msg = batch.header(index);
         const auto mark = timestamp(msg, software);
         if (tx) {
             if (!mark.has_id || mark.id >= sock.sample_ids.size()) throw std::runtime_error("Unknown TX timestamp ID");
@@ -230,9 +196,10 @@ int run(int argc, char** argv) {
             }
             const auto was_waiting = feed.waiting();
             publication.next = 0;
-            feed.push(source, {bytes.data(), static_cast<std::size_t>(n)}, start);
+            const auto bytes = batch.payload(index);
+            feed.push(source, bytes, start);
             if (books.ended()) throw std::runtime_error("Session ended before sample target");
-            if (!publication.next || !feed.valid()) continue;
+            if (!publication.next || !feed.valid()) return;
             const auto& bid = publication.quote.bid;
             const auto& ask = publication.quote.ask;
             std::array<char, 43> reply{};
@@ -244,7 +211,7 @@ int run(int argc, char** argv) {
             hft::store_be(reply.data() + 31, ask.price);
             hft::store_be(reply.data() + 35, ask.qty);
             const auto written = sendto(sock.fd, reply.data(), reply.size(), 0,
-                                        reinterpret_cast<sockaddr*>(&peer), msg.msg_namelen);
+                                        static_cast<const sockaddr*>(msg.msg_name), msg.msg_namelen);
             check(static_cast<int>(written), "sendto");
             if (static_cast<std::size_t>(written) != reply.size()) throw std::runtime_error("Incomplete quote reply");
             samples[sent] = {publication.next, mark.ns, 0,
@@ -253,6 +220,44 @@ int run(int argc, char** argv) {
             sock.sample_ids.push_back(sent++);
         }
         deadline = Clock::now() + std::chrono::seconds(5);
+    };
+    const auto receive = [&](unsigned line, unsigned limit, bool tx) {
+        const int n = batch.read(sockets[line].fd, limit, tx);
+        if (n < 0 && errno == EINTR) return;
+        if (n < 0 && errno == EAGAIN) {
+            if (tx) {
+                int error{};
+                socklen_t size = sizeof(error);
+                check(getsockopt(sockets[line].fd, SOL_SOCKET, SO_ERROR, &error, &size), "SO_ERROR");
+                if (error) throw std::system_error(error, std::generic_category(), "UDP socket");
+            }
+            return;
+        }
+        check(n, "recvmmsg");
+        for (int i = 0; i < n; ++i) process(line, tx, static_cast<unsigned>(i));
+    };
+    std::array<pollfd, 2> pollers{{{sockets[0].fd, 0, 0}, {sockets[1].fd, 0, 0}}};
+    unsigned first_line = 0;
+    while (finished < count) {
+        const auto now = Clock::now();
+        if (feed.expired(now)) feed.require_complete();
+        if (now >= deadline) throw std::runtime_error("Timed out waiting for a changed quote or its TX timestamp");
+        const auto until = std::min(deadline, feed.deadline().value_or(deadline));
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - now).count();
+        for (auto& socket : pollers) socket.events = sent < count ? POLLIN : 0;
+        const int rc = poll(pollers.data(), lines, static_cast<int>(left));
+        if (rc < 0 && errno == EINTR) continue;
+        check(rc, "poll");
+        if (rc == 0) continue;
+        // Bound each drain so the other line and the TX error queue get a turn.
+        for (unsigned turn = 0; turn < lines; ++turn) {
+            const unsigned line = first_line ^ turn;
+            const auto ready = pollers[line].revents;
+            if (ready & (POLLNVAL | POLLHUP)) throw std::runtime_error("Probe socket unavailable");
+            if (ready & POLLERR) receive(line, budget, true);
+            if ((ready & POLLIN) && sent < count) receive(line, std::min(count - sent, budget), false);
+        }
+        if (lines == 2) first_line ^= 1;
     }
     std::cout << "stamp_source,tx_id,next_sequence,rx_ns,tx_ns,rx_to_tx_ns,host_apply_ns,line,recovered\n";
     for (const auto& s : samples) {
