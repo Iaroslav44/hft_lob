@@ -3,18 +3,21 @@
 // Verify the merged output against explicit message ranges, independently of
 // the receiver's internal bank selection, arbitration and timeout state.
 module tb_ab_ingress;
-    wire conservative_done, trusted_done;
+    wire conservative_done, trusted_done, deadline_done;
     ab_ingress_scenarios conservative (.done(conservative_done));
     ab_ingress_scenarios #(.TRUST_ABORT_HEADER(1)) protected_header (.done(trusted_done));
+    ab_ingress_scenarios #(.GAP_WAIT_CYCLES(1)) deadline (.done(deadline_done));
     initial begin
-        wait (conservative_done && trusted_done);
+        wait (conservative_done && trusted_done && deadline_done);
         $display("RTL_TEST_PASS: tb_ab_ingress");
         $finish;
     end
 endmodule
 
-module ab_ingress_scenarios #(parameter bit TRUST_ABORT_HEADER = 0) (output reg done = 0);
-    localparam integer GAP_WAIT_CYCLES = 64;
+module ab_ingress_scenarios #(
+    parameter bit TRUST_ABORT_HEADER = 0,
+    parameter integer GAP_WAIT_CYCLES = 64
+) (output reg done = 0);
     reg clk = 0;
     always #5 clk = !clk;
     reg rst_n = 0;
@@ -224,12 +227,107 @@ module ab_ingress_scenarios #(parameter bit TRUST_ABORT_HEADER = 0) (output reg 
     endtask
 
     task automatic drain;
-        while (descriptors != expected_descriptors || !idle) @(negedge clk);
-        if (records != expected_records || recovery_needed)
+        while ((descriptors != expected_descriptors || !idle) && !recovery_needed) @(negedge clk);
+        if (records != expected_records || descriptors != expected_descriptors || recovery_needed)
             $fatal(1, "Missing record or unexpected recovery at end of batch");
     endtask
 
-    initial begin
+    if (GAP_WAIT_CYCLES == 1) begin : last_wait_edge
+        integer edge_number = 0, tlast_a, tlast_b;
+        always @(posedge clk) begin
+            edge_number = edge_number + 1;
+            if (s_axis_tvalid[0] && s_axis_tready[0] && s_axis_tlast[0]) tlast_a = edge_number;
+            if (s_axis_tvalid[1] && s_axis_tready[1] && s_axis_tlast[1]) tlast_b = edge_number;
+        end
+
+        // A's complete future packet opens the window. B's equal-length
+        // repair finishes one clock later, or two clocks later in the late case.
+        task automatic deadline_pair(input [63:0] first, input integer skew, input damaged);
+            configure(first);
+            if (skew == 1 && !damaged) begin
+                expect_order(first, 1);
+                expect_completion(first, 1, 1);
+                expect_order(first + 1, 1);
+                expect_completion(first + 1, 1, 1);
+            end
+            fork
+                frame(0, first + 1, 1, 3'b001, 0);
+                begin
+                    repeat (skew) @(negedge clk);
+                    frame(1, first, 1, 3'b001, 0, 0, damaged ? 7 : -1);
+                end
+            join
+            if (tlast_b - tlast_a != skew) $fatal(1, "Unexpected TLAST spacing");
+            if (skew == 1 && !damaged) begin
+                drain();
+                if (!caught_up || next_sequence != first + 2)
+                    $fatal(1, "Final-edge repair did not restore the cursor");
+            end else begin
+                if (!recovery_needed || fault_code != 4 || fault_sequence != first)
+                    $fatal(1, "Late or damaged repair extended the deadline");
+                wait (idle);
+            end
+        endtask
+
+        // Both B slots are complete before A retires. A duplicate hides the
+        // second slot, which can contain the repair or another future packet.
+        task automatic buffered_pair(input [63:0] first, input has_repair);
+            configure(first);
+            hold_completions = 1;
+            expect_order(first, 1);
+            expect_completion(first, 1, 1);
+            if (has_repair) begin
+                expect_order(first + 1, 1);
+                expect_completion(first + 1, 1, 1);
+                expect_order(first + 2, 1);
+                expect_completion(first + 2, 1, 1);
+            end
+            frame(0, first, 1, 3'b001, 0);
+            wait (m_completion_valid);
+            frame(0, first + 2, 1, 3'b001, 0);
+            frame(1, first, 1, 3'b001, 0);
+            frame(1, first + (has_repair ? 1 : 3), 1, 3'b001, 0);
+            hold_completions = 0;
+            if (has_repair) begin
+                drain();
+                if (!caught_up || next_sequence != first + 3)
+                    $fatal(1, "Buffered repair failed behind a duplicate");
+            end else begin
+                wait (next_sequence == first + 1);
+                @(posedge clk);
+                @(negedge clk);
+                if (!recovery_needed || fault_code != 4 || fault_sequence != first + 1)
+                    $fatal(1, "Buffered future traffic extended the deadline");
+                wait (idle);
+            end
+        endtask
+
+        task automatic control_at_deadline(input [63:0] first, input terminal_packet);
+            configure(first);
+            fork
+                frame(0, first, 1, 0, 0, 16);
+                frame(1, first, terminal_packet ? 16'hffff : 0, 0, 0);
+            join
+            if (tlast_b - tlast_a != 1) $fatal(1, "Control packet missed the last wait edge");
+            wait (recovery_needed && idle);
+            if (next_sequence !== first || fault_sequence !== first ||
+                fault_code !== (terminal_packet ? 4'd7 : 4'd4))
+                $fatal(1, "Incorrect terminal classification at the deadline");
+        endtask
+
+        initial begin
+            repeat (3) @(negedge clk);
+            rst_n = 1;
+            deadline_pair(100, 1, 0);
+            deadline_pair(110, 2, 0);
+            deadline_pair(120, 1, 1);
+            buffered_pair(200, 1);
+            buffered_pair(210, 0);
+            control_at_deadline(220, 1);
+            control_at_deadline(230, 0);
+            done = 1;
+        end
+    end else initial begin
         repeat (3) @(negedge clk);
         rst_n = 1;
         if (!recovery_needed) $fatal(1, "A checkpoint must be required on reset");

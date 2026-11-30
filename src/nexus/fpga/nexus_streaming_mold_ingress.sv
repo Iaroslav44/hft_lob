@@ -76,6 +76,7 @@ module nexus_streaming_mold_ingress #(
         .packet_valid(packet_valid), .packet_lock(1'b0), .packet_pop(drop || retired),
         .packet_session(packet_session), .packet_sequence(packet_sequence), .packet_count(packet_count),
         .packet_error(packet_error), .packet_records(packet_records),
+        .repair_cursor(64'd0), .repair_session(80'd0), .other_covers_cursor(),
         .record_read(record_read), .record_index(record_index), .record_data(record_data),
         .record_offset(record_offset)
     );
@@ -125,7 +126,10 @@ module moldudp64_event_banks #(
     input wire record_read,
     input wire [15:0] record_index,
     output wire [RECORD_BITS-1:0] record_data,
-    output wire [15:0] record_offset
+    output wire [15:0] record_offset,
+    input wire [63:0] repair_cursor,
+    input wire [79:0] repair_session,
+    output wire other_covers_cursor
 );
     localparam integer MAX_RECORDS = (MAX_PACKET_BYTES - 20) / (EVENT_VERSION == 2 ? 21 : 38);
     localparam integer ADDR_BITS = MAX_RECORDS <= 1 ? 1 : $clog2(MAX_RECORDS);
@@ -182,6 +186,20 @@ module moldudp64_event_banks #(
     reg [115:0] header [0:1];
     assign {packet_session, packet_count, packet_error, packet_records} = header[read_slot];
     assign packet_sequence = sequences[read_slot];
+    if (REORDER) begin : repair_probe
+        // A retired duplicate can hide an already accepted repair for one arbitration edge.
+        wire other = !read_slot;
+        wire [79:0] other_session;
+        wire [15:0] other_count, other_records;
+        wire [3:0] other_error;
+        assign {other_session, other_count, other_error, other_records} = header[other];
+        wire [63:0] first = sequences[other];
+        wire [63:0] limit = first + {48'd0, other_count};
+        assign other_covers_cursor = full && other_error == 0 && other_session == repair_session &&
+                other_count != 16'hffff && first <= repair_cursor && repair_cursor < limit;
+    end else begin : fifo_only
+        assign other_covers_cursor = 0;
+    end
 
     // The memory has one write and one read port. Only the owning packet's
     // descriptor exposes its records, so reset can invalidate both slots in O(1).

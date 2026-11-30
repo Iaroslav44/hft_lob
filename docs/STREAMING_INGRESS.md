@@ -8,6 +8,13 @@ The repair window is bounded by the available banks and `GAP_WAIT_CYCLES` (defau
 
 `caught_up` indicates that both lines' known ranges have retired and the channel has a trusted active checkpoint. It stays low across output backpressure when records are outstanding, an unresolved loss or an observed end marker. Use this level when deciding whether the host can publish a current book. A verified transport can deliver a malformed Mold payload whose intact header bounds the missing range. Each port records that range at the final input beat, even if an older packet is still at the head of the same bank pair. A supplied end-of-session sequence must also cover the trusted extent of a damaged packet. An upstream integrity abort leaves the Mold header untrusted by default, including a plausible sequence below the cursor. Unknown loss keeps the channel stale through subsequent data until end of session or checkpoint recovery. Set `TRUST_ABORT_HEADER=1` only in a shell that independently guarantees the Mold header bytes of aborted frames.
 
+The repair deadline includes the final input handshake. A validated data packet
+accepted on the last wait edge qualifies if it covers the missing sequence. A
+covering packet already buffered behind a retired duplicate also qualifies.
+The arbiter holds the timer at its limit until the qualifying bank entry is
+visible. Unrelated data, heartbeats and damaged copies cannot extend the wait.
+A verified session end at the missing sequence goes through the terminal check.
+
 ## Select the event format
 
 Set the top-level parameter `EVENT_VERSION=2` on either streaming ingress to carry every displayed-order mutation used by the CPU book. The FuseSoC targets `lifecycle` and `redundant_lifecycle` select this format. The default parameter value 1 selects the original 32-byte Add Order ABI. Choose the same version in the FPGA image and host consumer before enabling the queue.

@@ -52,6 +52,7 @@ module nexus_ab_mold_ingress #(
     reg [TIMER_BITS-1:0] wait_cycles;
     wire [1:0] available, bank_idle, valid, bad, old, ahead, covers, heartbeat, end_marker;
     wire [1:0] unbounded_copy;
+    wire [1:0] arriving_repair, arriving_end, buffered_repair;
     wire [79:0] pkt_session [0:1];
     wire [63:0] seq [0:1];
     wire [15:0] count [0:1], records [0:1], offset [0:1];
@@ -100,7 +101,10 @@ module nexus_ab_mold_ingress #(
         assign end_marker[PORT_INDEX] = trusted && count[PORT_INDEX] == 16'hffff && seq[PORT_INDEX] == next_sequence;
         // A heartbeat at the current cursor cannot vouch for a lost range.
         wire superseded = trusted && count[PORT_INDEX] == 0 && seq[PORT_INDEX] == next_sequence && copy_missing;
-        wire pop = !armed || (retired && owner == PORT_INDEX) || (decide && (bad[PORT_INDEX] || old[PORT_INDEX] || superseded));
+        wire discard_head = bad[PORT_INDEX] || old[PORT_INDEX] || superseded;
+        wire pop = !armed || (retired && owner == PORT_INDEX) || (decide && discard_head);
+        wire other_covers_cursor;
+        assign buffered_repair[PORT_INDEX] = discard_head && other_covers_cursor;
         wire capture_done, capture_header_complete, capture_abort, capture_bad;
         wire [79:0] capture_session;
         wire [63:0] capture_sequence;
@@ -114,6 +118,11 @@ module nexus_ab_mold_ingress #(
                              same_session && capture_sequence != 0;
         wire bounded = usable_header && !control && !range_limit[64];
         wire stale_control = usable_header && control && capture_sequence < next_sequence;
+        // A datagram accepted on the last wait edge enters arbitration one cycle later.
+        assign arriving_repair[PORT_INDEX] = capture_done && !damaged && !control &&
+                    capture_sequence <= next_sequence && boundary > next_sequence;
+        assign arriving_end[PORT_INDEX] = capture_done && !damaged && capture_count == 16'hffff &&
+                    capture_sequence == next_sequence;
         assign unbounded_copy[PORT_INDEX] = capture_done && damaged && !bounded && !stale_control;
         // Record damage at TLAST even when the other slot is locked or an
         // earlier duplicate is at the head. A short repair covers only its prefix.
@@ -152,6 +161,7 @@ module nexus_ab_mold_ingress #(
             .packet_lock(start && choice == PORT_INDEX), .packet_pop(pop), .packet_session(pkt_session[PORT_INDEX]),
             .packet_sequence(seq[PORT_INDEX]), .packet_count(count[PORT_INDEX]), .packet_records(records[PORT_INDEX]),
             .packet_error(error_code[PORT_INDEX]), .record_read(record_read && read_owner == PORT_INDEX),
+            .repair_cursor(next_sequence), .repair_session(session), .other_covers_cursor(other_covers_cursor),
             .record_index(record_index), .record_data(data[PORT_INDEX]), .record_offset(offset[PORT_INDEX])
         );
     end
@@ -164,6 +174,8 @@ module nexus_ab_mold_ingress #(
     );
 
     assign waiting_for_copy = decide && !terminal && (unknown_loss || (!start && copy_missing));
+    wire repair_pending = !unknown_loss && !(|unbounded_copy) && (|arriving_repair || |buffered_repair);
+    wire end_pending = |arriving_end || ((|end_seen) && earliest_end == next_sequence);
 
     // With no usable header a later data packet cannot establish the upper
     // bound of the lost range. Only a checkpoint or valid EOS can do that.
@@ -196,7 +208,7 @@ module nexus_ab_mold_ingress #(
             armed <= 0;
             fault_code <= inconsistent ? FAULT_OVERLAP : FAULT_SESSION_END;
             fault_sequence <= earliest_end;
-        end else if (waiting_for_copy && deadline) begin
+        end else if (waiting_for_copy && deadline && !repair_pending && !end_pending) begin
             armed <= 0;
             fault_code <= FAULT_GAP;
             fault_sequence <= next_sequence;
@@ -208,7 +220,7 @@ module nexus_ab_mold_ingress #(
             next_sequence <= m_completion_next_sequence;
         end else if (waiting_for_copy) begin
             suspect <= 1;
-            wait_cycles <= wait_cycles + 1'b1;
+            if (!deadline) wait_cycles <= wait_cycles + 1'b1;
         end
     end
 endmodule
