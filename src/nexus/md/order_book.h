@@ -78,14 +78,7 @@ public:
         }
 
         orders_[idx] = Order{id, price, qty, level->tail, 0, is_buy, attributed, attribution};
-        if (level->tail != 0) {
-            orders_[level->tail].next_order_idx = idx;
-        } else {
-            level->head = idx;
-            levels_.mark(price, is_buy);
-        }
-        level->tail = idx;
-        level->qty += qty;
+        link_tail(idx, orders_[idx], *level);
         ++size_;
         return idx;
     }
@@ -112,16 +105,35 @@ public:
         return true;
     }
 
-    // Replacement loses time priority and keeps side and attribution. Validation
-    // precedes release, and the released slot supplies capacity for the new order.
+    // Replacement loses time priority but retains the slot, side and attribution.
     [[nodiscard]] HFT_ALWAYS_INLINE bool replace_order(
         std::uint32_t idx, std::uint64_t id, std::uint32_t price, std::uint32_t qty) noexcept {
         if (!is_live(idx) || qty == 0 || price < base_price_) return false;
-        const Order previous = orders_[idx];
-        release_order(idx, orders_[idx]);
-        const auto replaced = add_order(id, price, qty, previous.is_buy,
-                                        previous.attributed, previous.attribution);
-        return replaced == idx;
+        auto& order = orders_[idx];
+        order.id = id;
+        SparsePriceLevels::Level* level;
+        if (price == order.price) {
+            // A pure ID change at the tail need not touch the level.
+            if (!order.next_order_idx && qty == order.qty) return true;
+            level = &levels_.existing(price, order.is_buy);
+            if (!order.next_order_idx) {
+                level->qty = level->qty - order.qty + qty;
+                order.qty = qty;
+                return true;
+            }
+            unlink_order(order, *level);
+        } else {
+            detach_order(order);
+            // At most capacity - 1 orders remain linked, so the level pool
+            // can always accommodate this already validated price.
+            level = levels_.ensure(price, order.is_buy);
+            order.price = price;
+        }
+        order.qty = qty;
+        order.prev_order_idx = level->tail;
+        order.next_order_idx = 0;
+        link_tail(idx, order, *level);
+        return true;
     }
 
     // The returned view remains valid until the corresponding node is modified.
@@ -183,8 +195,19 @@ private:
         return idx != 0 && idx < next_free_ && orders_[idx].qty != 0;
     }
 
-    HFT_ALWAYS_INLINE void release_order(std::uint32_t idx, Order& order) noexcept {
-        auto& level = levels_.existing(order.price, order.is_buy);
+    HFT_ALWAYS_INLINE void link_tail(std::uint32_t idx, const Order& order,
+                                     SparsePriceLevels::Level& level) noexcept {
+        if (level.tail != 0) {
+            orders_[level.tail].next_order_idx = idx;
+        } else {
+            level.head = idx;
+            levels_.mark(order.price, order.is_buy);
+        }
+        level.tail = idx;
+        level.qty += order.qty;
+    }
+
+    HFT_ALWAYS_INLINE void unlink_order(const Order& order, SparsePriceLevels::Level& level) noexcept {
         if (order.prev_order_idx != 0)
             orders_[order.prev_order_idx].next_order_idx = order.next_order_idx;
         else
@@ -195,8 +218,18 @@ private:
             level.tail = order.prev_order_idx;
 
         level.qty -= order.qty;
-        if (level.head == 0) levels_.erase(order.price, order.is_buy);
+    }
 
+    HFT_ALWAYS_INLINE void detach_order(const Order& order) noexcept {
+        // Drop a singleton directly instead of looking up its level twice.
+        if (!order.prev_order_idx && !order.next_order_idx)
+            levels_.erase(order.price, order.is_buy);
+        else
+            unlink_order(order, levels_.existing(order.price, order.is_buy));
+    }
+
+    HFT_ALWAYS_INLINE void release_order(std::uint32_t idx, Order& order) noexcept {
+        detach_order(order);
         order.qty = 0;
         order.prev_order_idx = 0;
         order.next_order_idx = free_head_;

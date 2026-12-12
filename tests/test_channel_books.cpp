@@ -120,6 +120,29 @@ void bounded_reorder() {
     check(!timer.expired(now) && timer.expired(now + budget), "Gap timeout boundary incorrect");
     rejected([&]{ timer.push(hft::FeedLine::B, frame(1, {add(1, 1)}), now + budget); }, "Expired gap healed silently");
 }
+void partial_repair_and_slot_reuse() {
+    hft::ChannelBooks books(configs);
+    hft::DualFeed feed(books, 4, budget);
+    const auto pair = frame(7, {add(1, 7), add(1, 8)});
+    feed.push(hft::FeedLine::A, frame(3, {add(1, 3)}), now);
+    feed.push(hft::FeedLine::A, pair, now);
+    feed.push(hft::FeedLine::A, frame(6, {add(1, 6)}), now);
+    feed.push(hft::FeedLine::A, frame(5, {add(1, 5)}), now);
+    feed.push(hft::FeedLine::B, pair, now);
+    const auto first = feed.missing_range();
+    check(first && first->first == 1 && first->count == 2 && feed.stats().duplicates == 1,
+          "Full window rejected a redundant copy or requested an overlapping repair");
+    feed.push(hft::FeedLine::Repair, frame(1, {add(1, 1), add(1, 2)}), now);
+    const auto second = feed.missing_range();
+    check(second && second->first == 4 && second->count == 1 && !feed.valid(),
+          "Partial repair skipped the next gap");
+    // The freed lowest slot still precedes the longer packet at the same cursor.
+    feed.push(hft::FeedLine::B, frame(7, {add(1, 7)}), now);
+    feed.push(hft::FeedLine::Repair, frame(4, {add(1, 4)}), now);
+    check(feed.valid() && !feed.waiting() && books.next_sequence() == 9 && books.book(1).size() == 8 &&
+          feed.stats().duplicates == 1 && feed.stats().peak_pending == 4,
+          "Slot reuse changed the replay order or dropped a pending suffix");
+}
 void unknown_extent() {
     hft::ChannelBooks books(configs);
     hft::DualFeed feed(books, 2, budget);
@@ -159,6 +182,7 @@ int main() {
     overlap_and_repair();
     terminal_and_corruption();
     bounded_reorder();
+    partial_repair_and_slot_reuse();
     unknown_extent();
     snapshot_subscription_boundary();
 }

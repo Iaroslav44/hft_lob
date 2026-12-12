@@ -81,8 +81,7 @@ public:
             books_.push_back(std::move(books));
         }
         scratch_.messages.reserve(nexus::replay::kMaxDatagramBytes / 2);
-        // The smallest routed ITCH record is a 19-byte Delete with a two-byte prefix.
-        events_.resize(nexus::replay::kMaxDatagramBytes / 21);
+        events_.resize(nexus::replay::kMaxPacketOrderEvents);
         dirty_.reserve(configs.size());
         changes_.reserve(configs.size());
     }

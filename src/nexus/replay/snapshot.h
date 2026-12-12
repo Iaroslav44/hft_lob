@@ -11,12 +11,13 @@
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include <fcntl.h>
 #include <unistd.h>
 
+#include "nexus/core/flat_hash_map.h"
+#include "nexus/core/platform.h"
 #include "nexus/md/feed_book.h"
 
 namespace nexus::replay {
@@ -69,8 +70,10 @@ inline void validate(const Snapshot& state) {
     if (!state.session_bound && (state.ended || !state.orders.empty() ||
         state.session != std::array<std::uint8_t, 10>{}))
         throw std::runtime_error("Unbound snapshot contains session state");
-    std::unordered_set<std::uint64_t> ids;
-    ids.reserve(state.orders.size());
+    if (state.orders.empty()) return;
+    // The book index provides a single allocation and admits every ID,
+    // including zero. Only membership matters during checkpoint validation.
+    nexus::core::FlatOrderMap ids(state.orders.size());
     bool first = true;
     bool previous_buy = true;
     std::uint32_t previous_price = 0;
@@ -78,7 +81,7 @@ inline void validate(const Snapshot& state) {
         if (order.is_buy > 1 || order.attributed > 1 || order.qty == 0 ||
             order.price < state.base_price)
             throw std::runtime_error("Snapshot order is outside the book domain");
-        if (!ids.insert(order.order_id).second)
+        if (!ids.try_emplace_slot(order.order_id, []() noexcept { return 1U; }))
             throw std::runtime_error("Snapshot contains a duplicate order ID");
         if (!order.attributed && order.attribution != 0)
             throw std::runtime_error("Snapshot attribution is not canonical");
@@ -95,8 +98,8 @@ inline void validate(const Snapshot& state) {
 inline std::vector<std::uint8_t> encode_snapshot(const Snapshot& state) {
     snapshot_detail::validate(state);
     std::vector<std::uint8_t> out;
-    out.reserve(snapshot_detail::header_size +
-                state.orders.size() * snapshot_detail::record_size + 8);
+    const auto body_size = snapshot_detail::header_size + state.orders.size() * snapshot_detail::record_size;
+    out.reserve(body_size + 8);
     out.insert(out.end(), snapshot_detail::magic.begin(), snapshot_detail::magic.end());
     snapshot_detail::append(out, 1, 4);
     snapshot_detail::append(out, state.base_price, 4);
@@ -108,14 +111,17 @@ inline std::vector<std::uint8_t> encode_snapshot(const Snapshot& state) {
     snapshot_detail::append(out, (state.session_bound ? 1U : 0U) | (state.ended ? 2U : 0U), 1);
     snapshot_detail::append(out, 0, 1);
     snapshot_detail::append(out, state.orders.size(), 4);
+    // Size the whole record area once. Bytes 22 and 23 stay zero.
+    out.resize(body_size);
+    auto* record = reinterpret_cast<char*>(out.data() + snapshot_detail::header_size);
     for (const auto& order : state.orders) {
-        snapshot_detail::append(out, order.order_id, 8);
-        snapshot_detail::append(out, order.price, 4);
-        snapshot_detail::append(out, order.qty, 4);
-        snapshot_detail::append(out, order.is_buy ? 1 : 0, 1);
-        snapshot_detail::append(out, order.attributed ? 1 : 0, 1);
-        snapshot_detail::append(out, order.attribution, 4);
-        snapshot_detail::append(out, 0, 2);
+        hft::store_be(record, order.order_id);
+        hft::store_be(record + 8, order.price);
+        hft::store_be(record + 12, order.qty);
+        record[16] = static_cast<char>(order.is_buy);
+        record[17] = static_cast<char>(order.attributed);
+        hft::store_be(record + 18, order.attribution);
+        record += snapshot_detail::record_size;
     }
     snapshot_detail::append(out, snapshot_detail::checksum(out), 8);
     return out;

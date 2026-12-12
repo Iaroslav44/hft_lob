@@ -38,9 +38,17 @@ on a fault. Reconfiguration clears all working state.
 
 The order rows and per-side level totals use synchronous RAM. The internal
 sum needs only `32 + ORDER_BITS` bits because each live order can contribute
-at most 2³² − 1 shares. When the best level empties, the engine selects the
-next occupied group, then the best occupied tick within it, and reads that
-level's total. Ordinary adds and partial fills skip this search.
+at most 2³² − 1 shares. A same-price replacement applies the signed difference
+between the old and new order sizes in one level write. A change of reference
+alone updates only the order index. Both paths check that the new reference is
+available before completing. For a price change, the level RAM reads the new
+tick on the same edge that it writes the old one.
+
+When a best level empties, the engine selects the next group in parallel with
+the level write. The group mask accounts for the pending removal or insertion.
+Surviving ticks in the former best group take priority over all other groups.
+Deleting the only order on a side clears its quote immediately. Repricing that
+order establishes the new best directly, even at a worse price.
 
 ## Commit, freshness and restart
 
@@ -110,6 +118,21 @@ tests. Every sample must be positive and each quote must be current at transfer.
 |---:|---:|---:|---:|
 | 1 | 6 | 8 | 8 |
 | 4 | 15 | 22 | 22 |
+
+The mutation fixture drains the previous packet before issuing one U or D
+message. It exercises each case six times per side and compares every quote
+with the C++ replay. The following cycle counts run from the accepted final
+input beat to the first quote offer. The baseline is commit `61bf34f`.
+
+| Single-message packet | Baseline cycles | Optimised cycles |
+|---|---:|---:|
+| Replace only the order reference | 12 | 6 |
+| Replace at the same price with a different size | 12 | 7 |
+| Reprice between deeper levels, move away from a shared best, or establish a better price | 12 | 8 |
+| Move the best order onto the next occupied price or past an intervening level | 12 | 10 |
+| Move the only order on a side to a worse price | 12 | 8 |
+| Delete the best and select another tick in the same or a different group | 9 | 8 |
+| Delete the last order on the side | 7 | 6 |
 
 The test writes the raw cycle traces and `rtl-bbo/timing.json` in the build
 directory. At the default widths, Yosys 0.69 maps the two order ways and the

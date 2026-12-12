@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -59,9 +60,13 @@ public:
             ids_[selected++] = order.order_id;
         }
         if (selected > book_.capacity() - book_.size()) return reject();
+        // Strictly increasing references are already unique. Sort only the
+        // scratch IDs on an inversion, preserving arrival order in decoded_.
         const auto last = ids_.begin() + selected;
-        std::sort(ids_.begin(), last);
-        if (std::adjacent_find(ids_.begin(), last) != last) return reject();
+        if (std::adjacent_find(ids_.begin(), last, std::greater_equal<>{}) != last) {
+            std::sort(ids_.begin(), last);
+            if (std::adjacent_find(ids_.begin(), last) != last) return reject();
+        }
         for (std::size_t i = 0; i < selected; ++i) {
             // Capacity, uniqueness, fields and price range are already checked.
             if (book_.apply_add(decoded_[i]) != hft::IngestResult::Applied)

@@ -60,6 +60,27 @@ public:
         return true;
     }
 
+    // Validate both IDs before updating the slot. The callback must not re-enter
+    // the map. A rejected update leaves the original mapping intact.
+    template<class ReplaceSlot>
+    [[nodiscard]] bool try_rekey(std::uint64_t from, std::uint64_t to, ReplaceSlot&& replace_slot)
+        noexcept(noexcept(replace_slot(std::uint32_t{}))) {
+        const auto source = find_bucket(from);
+        if (source == entries_.size() || !entries_[source].occupied) return false;
+        const auto vacancy = find_bucket(to);
+        if (entries_[vacancy].occupied) return false;
+        const auto slot = entries_[source].value;
+        if (!replace_slot(std::uint32_t{slot})) return false;
+
+        // Backward shifting creates exactly one new vacancy. Reuse the earlier
+        // of the two on the new key's probe path, including across wraparound.
+        const auto hole = close_hole(source);
+        const auto home = hash(to) & mask_;
+        const auto dest = ((hole - home) & mask_) < ((vacancy - home) & mask_) ? hole : vacancy;
+        entries_[dest] = {to, slot, true};
+        return true;
+    }
+
     // Compatibility entry point; use try_insert() when capacity failure is expected.
     void insert(std::uint64_t key, std::uint32_t value) {
         if (!try_insert(key, value)) throw std::runtime_error("Map full");
@@ -81,6 +102,19 @@ public:
     }
 
     void erase(std::uint64_t key) noexcept { (void)extract(key); }
+
+    // Inspect a live slot and erase it if requested, without a second lookup.
+    // The predicate must not re-enter the map.
+    template<class Predicate>
+    void erase_if(std::uint64_t key, Predicate&& predicate)
+        noexcept(noexcept(predicate(std::uint32_t{}))) {
+        const auto idx = find_bucket(key);
+        if (idx == entries_.size() || !entries_[idx].occupied) return;
+        if (predicate(std::uint32_t{entries_[idx].value})) {
+            close_hole(idx);
+            --size_;
+        }
+    }
 
 private:
     [[nodiscard]] std::size_t find_bucket(std::uint64_t key) const noexcept {
@@ -106,22 +140,21 @@ private:
         return count;
     }
 
-    void close_hole(std::size_t hole) noexcept {
-        entries_[hole].occupied = false;
+    std::size_t close_hole(std::size_t hole) noexcept {
         std::size_t idx = (hole + 1) & mask_;
-        for (std::size_t probes = 0; probes < entries_.size(); ++probes) {
-            Entry& entry = entries_[idx];
-            if (!entry.occupied) return;
+        while (entries_[idx].occupied) {
+            const Entry& entry = entries_[idx];
             const std::size_t home = hash(entry.key) & mask_;
             // Move only when the hole lies on this key's modular probe path.
             // Closing holes avoids tombstone accumulation under sustained churn.
             if (((hole - home) & mask_) < ((idx - home) & mask_)) {
                 entries_[hole] = entry;
-                entry.occupied = false;
                 hole = idx;
             }
             idx = (idx + 1) & mask_;
         }
+        entries_[hole].occupied = false;
+        return hole;
     }
 
     [[nodiscard]] static std::size_t hash(std::uint64_t key) noexcept {

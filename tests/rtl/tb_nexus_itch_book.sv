@@ -67,8 +67,15 @@ module tb_nexus_itch_book;
         expect_bbo(1, 0, 64'h1fffffffe, 0, 0, 0);
         apply_event("D", 5, 0, 0, 0, 0, 43);
         expect_bbo(1, 0, 64'h1fffffffe, 0, 0, 0);
+        // Both signed replacement deltas exceed INT32_MAX in magnitude.
+        apply_event("U", 5, 0, 1, 0, 10, 42);
+        expect_bbo(1, 0, 64'h100000000, 0, 0, 0);
+        apply_event("U", 10, 0, 32'hffffffff, 0, 5, 42);
+        expect_bbo(1, 0, 64'h1fffffffe, 0, 0, 0);
+        apply_event("U", 5, 0, 32'hffffffff, 0, 15, 42);
+        expect_bbo(1, 0, 64'h1fffffffe, 0, 0, 0);
         // Replace into a full set by reclaiming the source way, preserving side.
-        apply_event("U", 5, 63, 2, 0, 10, 42);
+        apply_event("U", 15, 63, 2, 0, 10, 42);
         expect_bbo(1, 63, 2, 0, 0, 0);
         apply_event("C", 10, 700, 2, 0, 0, 42);
         expect_bbo(1, 0, 32'hffffffff, 0, 0, 0);
@@ -100,6 +107,12 @@ module tb_nexus_itch_book;
         apply_event("A", 1, 1000, 2, 1, 0, 42);
         apply_event("A", 2, 1003, 3, 0, 0, 42);
         apply_event("U", 1, 1010, 1, 0, 2, 42);
+        expect_fault(BAD_ORDER);
+        configure(1000);
+        apply_event("A", 1, 1000, 2, 1, 0, 42);
+        apply_event("A", 2, 1003, 3, 0, 0, 42);
+        // A reference-only replacement must still reject a live destination ID.
+        apply_event("U", 1, 1000, 2, 0, 2, 42);
         expect_fault(BAD_ORDER);
         configure(1000);
         apply_event("A", 0, 1000, 1, 0, 0, 42);

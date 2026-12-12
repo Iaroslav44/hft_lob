@@ -106,7 +106,16 @@ void validate_output_path(const Options& opts) {
     }
 }
 
+}  // namespace
+
+namespace nexus::replay {
+
 class Replay {
+    struct PendingEvent {
+        hft::ItchOrderEvent order;
+        std::uint64_t sequence;
+    };
+
 public:
     explicit Replay(Snapshot initial, bool event_quotes)
         : state_(std::move(initial)),
@@ -116,9 +125,10 @@ public:
             // Keep the decoded checkpoint only until both live books own it.
             std::vector<hft::RestingOrder> orders;
             orders.swap(state_.orders);
-            if (!committed_.import_orders(orders) || !staging_.import_orders(orders))
+            if (!committed_.load_initial_orders(orders) || !staging_.load_initial_orders(orders))
                 throw std::runtime_error("Snapshot cannot initialize the book");
         }
+        events_.reserve(kMaxPacketOrderEvents);
     }
 
     std::uint64_t next() const noexcept { return state_.next_sequence; }
@@ -157,15 +167,22 @@ public:
                     hft::ItchParseResult::Invalid)
                 throw std::runtime_error("Invalid ITCH message at sequence " + std::to_string(packet.first + i));
         }
-        // Both books begin a packet in the same logical state. Staging is never
-        // published; any invalid message aborts the process before commit.
+        // Keep only validated mutations. Skipped records still occupy wire
+        // sequence numbers and must not shift the cursor reported for a quote.
+        events_.clear();
         for (std::size_t i = skip; i != packet.messages.size(); ++i) {
             const auto message = packet.messages[i];
             if (message.empty()) continue;
-            if (staging_.ingest(reinterpret_cast<const char*>(message.data()), message.size()) ==
-                hft::IngestResult::Invalid)
+            hft::ItchOrderEvent order;
+            const auto parsed = hft::parse_itch_order_event(
+                reinterpret_cast<const char*>(message.data()), message.size(), order);
+            if (parsed == hft::ItchParseResult::Skipped) continue;
+            const auto result = parsed == hft::ItchParseResult::Invalid ?
+                hft::IngestResult::Invalid : staging_.apply_parsed(order);
+            if (result == hft::IngestResult::Invalid)
                 throw std::runtime_error("Invalid ITCH message or book transition at sequence " +
                                          std::to_string(packet.first + i));
+            if (result == hft::IngestResult::Applied) events_.push_back({order, packet.first + i});
         }
         if (!duplicate) bind(packet);
         if (terminal) state_.ended = true;
@@ -183,15 +200,13 @@ public:
             emit(terminal ? "end" : "heartbeat");
             return;
         }
-        for (std::size_t i = skip; i != packet.messages.size(); ++i) {
-            const auto message = packet.messages[i];
-            const auto result = message.empty() ? hft::IngestResult::Skipped :
-                committed_.ingest(reinterpret_cast<const char*>(message.data()), message.size());
-            if (result == hft::IngestResult::Invalid)
+        for (const auto& event : events_) {
+            if (committed_.apply_parsed(event.order) != hft::IngestResult::Applied)
                 throw std::logic_error("Replay staging invariant failed");
-            state_.next_sequence = packet.first + i + 1;
-            if (event_quotes_ && result == hft::IngestResult::Applied)
-                emit("event", {}, state_.next_sequence - 1);
+            if (event_quotes_) {
+                state_.next_sequence = event.sequence + 1;
+                emit("event", {}, event.sequence);
+            }
         }
         state_.next_sequence = packet.first + packet.count;
         emit("packet");
@@ -245,9 +260,15 @@ private:
     Snapshot state_;
     hft::FeedBook committed_;
     hft::FeedBook staging_;
+    std::vector<PendingEvent> events_;
     bool stale_{false};
     bool event_quotes_{false};
 };
+
+}  // namespace nexus::replay
+
+namespace {
+using nexus::replay::Replay;
 
 void run(const Options& opts, Replay& replay) {
     std::ifstream input(opts.input, std::ios::binary);
@@ -260,8 +281,9 @@ void run(const Options& opts, Replay& replay) {
     replay.emit("start");
     std::vector<std::uint8_t> bytes;
     std::vector<std::uint8_t> recovery_bytes;
+    Packet packet, repair;
     while (nexus::replay::read_datagram(input, bytes)) {
-        const auto packet = nexus::replay::parse_packet(bytes);
+        nexus::replay::parse_packet(bytes, packet);
         const bool gap = packet.first > replay.next();
         if (gap) {
             // The future packet and its borrowed message spans remain alive
@@ -271,7 +293,7 @@ void run(const Options& opts, Replay& replay) {
             while (replay.next() < packet.first) {
                 if (!nexus::replay::read_datagram(recovery, recovery_bytes))
                     throw std::runtime_error("Recovery capture does not fill the requested range");
-                const auto repair = nexus::replay::parse_packet(recovery_bytes);
+                nexus::replay::parse_packet(recovery_bytes, repair);
                 if (repair.count == nexus::replay::kEndSessionCount)
                     throw std::runtime_error("End of session inside missing range");
                 if (packet.count == nexus::replay::kEndSessionCount && repair.count != 0 &&

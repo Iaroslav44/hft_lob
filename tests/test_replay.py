@@ -124,6 +124,19 @@ class ReplayTests(unittest.TestCase):
         restored_orders = snapshot_orders(resumed.read_bytes())
         self.assertEqual(restored_orders[0], (44, 102, 5, 1, 1, 0x41424344, 0))
 
+    def test_snapshot_matches_wire_layout_at_field_limits(self):
+        target = self.root / "limits.snapshot"
+        u64, u32 = (1 << 64) - 1, (1 << 32) - 1
+        source = capture(packet(1, add(0, u32, 0, attributed=True),
+                                add(u64, 1, u32, buy=False)))
+        self.run_replay(source, "--snapshot-out", target)
+        header = struct.pack(">8sIIIHHQ10sBBI", b"NXSBOOK1", 1, 0, 64, 1, 0, 3, SESSION, 1, 0, 2)
+        bid = struct.pack(">QIIBB4sH", 0, 0, u32, 1, 1, b"ABCD", 0)
+        ask = struct.pack(">QIIBBIH", u64, u32, 1, 0, 0, 0, 0)
+        body = header + bid + ask
+        self.assertEqual(target.read_bytes(), body + checksum(body))
+        self.run_replay(capture(packet(3, delete(u64), delete(0))), "--snapshot-in", target)
+
     def test_fifo_and_byte_deterministic_empty_resume(self):
         first = self.root / "first.snapshot"
         second = self.root / "second.snapshot"
@@ -325,6 +338,17 @@ class ReplayTests(unittest.TestCase):
         rows, _ = self.run_replay(capture(packet(1, add(1), delete(99))),
                                   "--event-quotes", expected=2)
         self.assertFalse(any(row["event"] == "event" for row in rows))
+
+    def test_event_cursors_across_overlap_and_filtered_messages(self):
+        foreign = common("D", locate=2) + struct.pack(">Q", 1)
+        data = capture(packet(1, add(1), b""),
+                       packet(1, add(1), b"", foreign, cancel(1, 2), b"", add(2), foreign),
+                       packet(8, foreign, b""))
+        rows, _ = self.run_replay(data, "--event-quotes")
+        self.assertEqual([(r["sequence"], r["next_sequence"], r["bid"]["quantity"])
+                          for r in rows if r["event"] == "event"],
+                         [(1, 2, 10), (4, 5, 8), (6, 7, 18)])
+        self.assertEqual([r["next_sequence"] for r in rows if r["event"] == "packet"], [3, 8, 10])
 
     def test_snapshot_output_cannot_replace_capture(self):
         source = self.root / "source.mold"

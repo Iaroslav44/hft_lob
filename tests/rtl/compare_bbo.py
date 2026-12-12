@@ -260,6 +260,27 @@ def generated(directory, reference, simulator):
     s.simulate(directory, simulator, host(directory, reference, s.datagrams))
 
 
+def timed_edges(directory, reference, simulator, s):
+    count = len(s.datagrams)
+    expected = host(directory, reference, s.datagrams)
+    times = s.simulate(directory, simulator, expected, current_at=dict.fromkeys(range(count), 1))
+    if ([index for index, _ in times["first"]] != list(range(count)) or
+            [index for index, _ in times["last"]] != list(range(count)) or
+            [cursor for cursor, _ in times["offer"]] != [row[2] for row in expected]):
+        raise AssertionError("Timing samples do not cover the complete capture")
+    starts = [cycle for _, cycle in times["first"]]
+    ends = [cycle for _, cycle in times["last"]]
+    offers = [cycle for _, cycle in times["offer"]]
+    return starts, ends, offers
+
+
+def cycle_stats(label, values, limit):
+    for sample, cycles in enumerate(values):
+        if not 1 <= cycles <= limit:
+            raise AssertionError(f"{label}[{sample}] took {cycles} cycles, expected 1..{limit}")
+    return {"min": min(values), "median": statistics.median(values), "max": max(values)}
+
+
 def timing(directory, reference, simulator, per_packet, max_latency, max_interval):
     s = Schedule()
     sequence = 1
@@ -268,28 +289,52 @@ def timing(directory, reference, simulator, per_packet, max_latency, max_interva
         sequence += per_packet
     s.step("drain", len(s.datagrams))
     s.step("settle", sequence)
-    count = len(s.datagrams)
-    times = s.simulate(directory, simulator, host(directory, reference, s.datagrams),
-                       current_at=dict.fromkeys(range(count), 1))
-    if ([index for index, _ in times["first"]] != list(range(count)) or
-            [index for index, _ in times["last"]] != list(range(count)) or
-            [cursor for cursor, _ in times["offer"]] != list(range(1+per_packet, sequence+1, per_packet))):
-        raise AssertionError("Timing samples do not cover the complete capture")
-    starts = [cycle for _, cycle in times["first"]]
-    ends = [cycle for _, cycle in times["last"]]
-    offers = [cycle for _, cycle in times["offer"]]
-    spans = {"tlast_to_offer": [b-a for a, b in zip(ends, offers)],
-             "first_beat_interval": [b-a for a, b in zip(starts, starts[1:])],
-             "quote_interval": [b-a for a, b in zip(offers, offers[1:])]}
-    measurements = {}
-    for label, values in spans.items():
-        limit = max_latency if label == "tlast_to_offer" else max_interval
-        for sample, cycles in enumerate(values):
-            if not 1 <= cycles <= limit:
-                raise AssertionError(f"{directory.name} {label}[{sample}] took {cycles} cycles, "
-                                     f"expected 1..{limit}")
-        measurements[label] = {"min": min(values), "median": statistics.median(values), "max": max(values)}
-    return measurements
+    starts, ends, offers = timed_edges(directory, reference, simulator, s)
+    return {"tlast_to_offer": cycle_stats("tlast_to_offer", [b-a for a, b in zip(ends, offers)], max_latency),
+            "first_beat_interval": cycle_stats("first_beat_interval", [b-a for a, b in zip(starts, starts[1:])], max_interval),
+            "quote_interval": cycle_stats("quote_interval", [b-a for a, b in zip(offers, offers[1:])], max_interval)}
+
+
+def mutation_timing(directory, reference, simulator):
+    s = Schedule()
+    labels = []
+    sequence = 1
+    maximum = (1 << 32) - 1
+    for buy in (True, False):
+        low, inside, middle, best, improved = (120, 155, 175, 222, 231) if buy else (331, 296, 276, 229, 220)
+        steps = [
+            (None, 0, [add(0, 10, low, buy), add(1, maximum, best, buy),
+                    add(2, maximum, best, buy), add(3, 17, middle, buy),
+                    add(4, 5, middle - 1 if buy else middle + 1, buy)]),
+            ("rename_best", 6, [replace(1, 7, maximum, best)]),
+            ("replace_same_best", 7, [replace(7, 11, 45, best)]),
+            ("replace_same_deep", 7, [replace(0, 10, 8, low)]),
+            ("replace_between_deep", 8, [replace(10, 12, 33, inside)]),
+            ("replace_from_shared_best", 8, [replace(11, 13, maximum, inside)]),
+            ("replace_to_better", 8, [replace(12, 14, 31, improved)]),
+            ("replace_into_best_group", 10, [replace(14, 16, 23, best)]),
+            (None, 0, [replace(16, 17, 31, improved)]),
+            ("replace_last_at_best", 10, [replace(17, 15, 12, low)]),
+            ("delete_last_at_best", 8, [delete(2)]),
+            ("delete_within_group", 8, [delete(3)]),
+            (None, 0, [delete(4), delete(13)]),
+            ("replace_only_level", 8, [replace(15, 18, 13, low - 1 if buy else low + 1)]),
+            ("delete_only_level", 6, [delete(18)]),
+        ]
+        for _ in range(6):
+            for label, limit, messages in steps:
+                s.send(packet(sequence, *messages))
+                sequence += len(messages)
+                labels.append((label, limit))
+                # Isolate mutation latency from earlier packets waiting in the banks.
+                s.step("drain", len(labels))
+    s.step("settle", sequence)
+    _, ends, offers = timed_edges(directory, reference, simulator, s)
+    latencies = {}
+    for case, end, offer in zip(labels, ends, offers):
+        if case[0] is not None:
+            latencies.setdefault(case, []).append(offer - end)
+    return {label: cycle_stats(label, values, limit) for (label, limit), values in latencies.items()}
 
 
 def main():
@@ -318,6 +363,9 @@ def main():
         directory.mkdir(exist_ok=True)
         measurements[directory.name] = timing(directory, args.reference.resolve(), simulator,
                                               per_packet, max_latency, max_interval)
+    directory = output / "mutations"
+    directory.mkdir(exist_ok=True)
+    measurements[directory.name] = mutation_timing(directory, args.reference.resolve(), simulator)
     (output / "timing.json").write_text(json.dumps(measurements, indent=2) + "\n")
     print("PASS FPGA BBO timing (cycles):", json.dumps(measurements))
 

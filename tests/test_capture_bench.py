@@ -92,6 +92,20 @@ class CaptureBench(unittest.TestCase):
         self.assertIsNone(row["scheduled_to_bbo_ns"])
         self.assertEqual(row["bbo_samples"], 0)
 
+    def test_scaled_clock_keeps_unscaled_span_and_timestamp_checks(self):
+        heartbeat = ethernet(packet(1))
+        frames = [(1, 500, heartbeat), (2, 503, heartbeat)]
+        for speed in ("0", "1000000"):
+            with self.subTest(speed=speed):
+                row = json.loads(self.invoke(pcap(frames), "--speed", speed).stdout)
+                self.assertEqual(row["capture_span_ns"], 1_000_000_003)
+                lag = row["generator_lag_ns"]
+                self.assertLessEqual(lag["p50"], lag["max"])
+                self.assertEqual((lag["p99"], lag["p99_9"]), (lag["max"], lag["max"]))
+                # Scaling would hide this one-nanosecond reversal.
+                bad = self.invoke(pcap(frames + [(2, 502, heartbeat)]), "--speed", speed, status=2)
+                self.assertIn("timestamps move backwards", bad.stderr)
+
     def test_only_final_changed_quotes_reach_the_callback(self):
         from test_replay import delete
         ask = add(4, 3, 120, False)

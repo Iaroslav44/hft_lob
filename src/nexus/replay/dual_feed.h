@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <tuple>
 
 #include "nexus/md/channel_books.h"
 
@@ -33,6 +34,7 @@ public:
         if (!window || window > 1024 || wait <= Clock::duration::zero())
             throw std::invalid_argument("Invalid feed recovery window");
         pending_.resize(window);
+        order_.reserve(window);
         for (auto& slot : pending_) slot.bytes.reserve(nexus::replay::kMaxDatagramBytes);
     }
     [[nodiscard]] const DualFeedStats& stats() const noexcept { return stats_; }
@@ -56,8 +58,13 @@ public:
         const auto first = channel_.next_sequence();
         if (!waiting() || !channel_.session_ || first >= channel_.required_) return std::nullopt;
         auto until = channel_.required_;
-        for (const auto& slot : pending_)
-            if (!slot.bytes.empty() && slot.first > first) until = std::min(until, slot.first);
+        for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
+            const auto sequence = pending_[*it].first;
+            if (sequence > first) {
+                until = std::min(until, sequence);
+                break;
+            }
+        }
         return MoldRequest{*channel_.session_, first,
                            static_cast<std::uint16_t>(std::min<std::uint64_t>(65535, until - first))};
     }
@@ -161,7 +168,7 @@ public:
 
 private:
     void finish_gap(Time now) {
-        if (!unknown_loss_ && pending_count_ == 0 && channel_.next_sequence() >= channel_.required_) {
+        if (!unknown_loss_ && order_.empty() && channel_.next_sequence() >= channel_.required_) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - *gap_since_).count();
             stats_.max_stale_ns = std::max(stats_.max_stale_ns, static_cast<std::uint64_t>(elapsed));
             ++stats_.healed;
@@ -188,41 +195,51 @@ private:
         ++stats_.gaps;
     }
     void retain(std::span<const std::uint8_t> bytes) {
-        Pending* free = nullptr;
-        for (auto& entry : pending_) {
-            if (entry.bytes.empty()) { if (!free) free = &entry; }
-            else if (entry.first == packet_.first && std::ranges::equal(bytes, entry.bytes)) {
+        // Only packets with the same first sequence can be identical. Check
+        // these even at capacity so a redundant copy cannot exhaust the window.
+        auto pos = std::lower_bound(order_.begin(), order_.end(), packet_.first,
+            [this](auto id, auto first) { return pending_[id].first > first; });
+        const bool end = packet_.count == nexus::replay::kEndSessionCount;
+        for (auto it = pos; it != order_.end(); ++it) {
+            const auto& entry = pending_[*it];
+            if (entry.first != packet_.first) break;
+            if (std::ranges::equal(bytes, entry.bytes)) {
                 ++stats_.duplicates;
                 return;
             }
+            if (std::tie(entry.end_marker, *it) > std::tie(end, first_free_)) pos = it + 1;
         }
-        if (!free) channel_.fail("Redundant feed window exhausted; restore a trusted checkpoint");
-        free->first = packet_.first;
-        free->end_marker = packet_.count == nexus::replay::kEndSessionCount;
-        free->bytes.assign(bytes.begin(), bytes.end());
-        stats_.peak_pending = std::max(stats_.peak_pending, ++pending_count_);
+        if (first_free_ == pending_.size())
+            channel_.fail("Redundant feed window exhausted; restore a trusted checkpoint");
+        auto& slot = pending_[first_free_];
+        slot.first = packet_.first;
+        slot.end_marker = end;
+        slot.bytes.assign(bytes.begin(), bytes.end());
+        order_.insert(pos, first_free_);
+        do { ++first_free_; } while (first_free_ < pending_.size() && !pending_[first_free_].bytes.empty());
+        stats_.peak_pending = std::max(stats_.peak_pending, order_.size());
     }
     void drain() {
-        while (pending_count_) {
-            Pending* selected = nullptr;
-            for (auto& slot : pending_) {
-                if (!slot.bytes.empty() && slot.first <= channel_.next_sequence() &&
-                    (!selected || slot.first < selected->first ||
-                     (slot.first == selected->first && selected->end_marker && !slot.end_marker)))
-                    selected = &slot;
-            }
-            if (!selected) return;
-            nexus::replay::parse_packet(selected->bytes, packet_);
+        while (!order_.empty()) {
+            const auto id = order_.back();
+            auto& slot = pending_[id];
+            if (slot.first > channel_.next_sequence()) return;
+            nexus::replay::parse_packet(slot.bytes, packet_);
             const auto result = channel_.consume_packet(packet_);
             if (result == ChannelResult::Duplicate) ++stats_.duplicates;
             if (result == ChannelResult::End) unknown_loss_ = false;
-            selected->bytes.clear();
-            --pending_count_;
+            slot.bytes.clear();
+            first_free_ = std::min(first_free_, id);
+            order_.pop_back();
         }
     }
 
     ChannelBooks& channel_;
     std::vector<Pending> pending_;
+    // Reverse (sequence, end marker, slot) order. Draining pops the smallest
+    // ready sequence, breaking ties by the original lowest-slot priority.
+    std::vector<std::uint16_t> order_;
+    std::uint16_t first_free_{};
     // The channel owns its single-writer decode scratch across checkpoint swaps.
     nexus::replay::Packet& packet_;
     Clock::duration wait_;
@@ -230,7 +247,6 @@ private:
     Time deadline_{};
     FeedLine gap_line_{FeedLine::A};
     bool alternate_{}, repair_used_{}, unknown_loss_{}, hold_{}, automatic_publication_{true};
-    std::size_t pending_count_{};
     std::uint64_t loss_generation_{};
     DualFeedStats stats_;
 };

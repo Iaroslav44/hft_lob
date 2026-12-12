@@ -131,9 +131,12 @@ An invalid later message therefore cannot publish an earlier mutation from the
 same packet. An error leaves the last committed packet's state observable as
 stale. Invalid staging state is never reused; replay terminates immediately.
 
-This adds a fixed second book and a second pass over accepted messages, not a
-copy of all resting orders per packet. The lifecycle mutations remain bounded
-and allocation-free. File I/O, packet framing vectors, JSON output and snapshot
+Replay decodes each wire message once. A bounded buffer retains the validated
+mutations for the subscribed locate and their original sequence numbers.
+The commit pass reads only those mutations. The live and recovery readers
+reuse separate packet buffers so a repair cannot overwrite a held datagram.
+The lifecycle mutations remain bounded and allocation-free. File I/O, packet
+framing vectors, JSON output and snapshot
 serialization are offline control-path work; this CLI is not a latency benchmark
 or an allocation-free network receive loop.
 

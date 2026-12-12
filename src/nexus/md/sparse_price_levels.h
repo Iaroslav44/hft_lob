@@ -229,13 +229,17 @@ public:
         const auto id = pages_[page].levels[price % page_size];
         return id ? &levels_[id] : nullptr;
     }
+    // Callers hold a live order, so the level and its page are present.
     Level& existing(std::uint32_t price, bool buy) noexcept {
-        return *const_cast<Level*>(find(price, buy));
+        if (auto* slot = dense_level(price, buy)) return *slot;
+        const auto page = leaf(roots_[!buy], price >> page_bits);
+        return levels_[pages_[page].levels[price % page_size]];
     }
     void erase(std::uint32_t price, bool buy) noexcept {
         const unsigned side = !buy;
         const auto tick = std::uint64_t{price} - dense_base_;
         if (tick < dense_ticks_) {
+            dense_[tick * 2 + side] = {};
             auto& bits = occupied_ticks_[side][tick / 64];
             bits &= ~(std::uint64_t{1} << (tick % 64));
             if (!bits) occupied_words_[side] &= ~(1U << (tick / 64));

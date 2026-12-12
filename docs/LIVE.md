@@ -110,8 +110,10 @@ observed on each socket.
 
 The single-writer path preallocates books, locate routing, parser scratch and
 reorder buffers at startup. Accepted in-order traffic takes no heap allocations
-or pending-window scans. The window is scanned only during recovery. Linux
-socket scheduling and the host-clock gap statistics describe this receiver;
+or pending-window scans. During recovery a preallocated index orders occupied
+slots by sequence, with end markers following data at the same sequence.
+Draining checks only the earliest pending packet. Linux socket scheduling
+and the host-clock gap statistics describe this receiver;
 physical RX/TX measurements require hardware timestamps.
 
 ## Quiet-line latency during bursts

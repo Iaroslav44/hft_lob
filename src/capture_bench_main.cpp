@@ -57,7 +57,7 @@ Options options(int argc, char** argv) {
 }
 
 struct Arrival {
-    std::uint64_t timestamp;
+    std::int64_t due_offset_ns;
     std::size_t offset;
     std::uint32_t length;
     std::size_t frame;
@@ -66,6 +66,7 @@ struct Arrival {
 struct Tape {
     std::vector<std::uint8_t> bytes;
     std::vector<Arrival> arrivals;
+    std::uint64_t capture_span_ns = 0;
     std::size_t frames = 0;
     unsigned resolution_ns = 0;
 };
@@ -77,18 +78,24 @@ Tape load_tape(const Options& opts) {
     Tape tape;
     tape.resolution_ns = reader.resolution_ns();
     std::vector<std::uint8_t> frame;
-    std::uint64_t timestamp;
+    std::uint64_t timestamp, first = 0, previous = 0;
     while (reader.next(frame, timestamp)) {
         ++tape.frames;
         const auto payload = nexus::replay::udp_payload(frame, opts.dst_port, opts.dst_ip);
         if (!payload) continue;
-        if (!tape.arrivals.empty() && timestamp < tape.arrivals.back().timestamp)
+        if (tape.arrivals.empty()) first = timestamp;
+        if (timestamp < previous)
             throw std::runtime_error("Selected packet timestamps move backwards");
-        tape.arrivals.push_back({timestamp, tape.bytes.size(), static_cast<std::uint32_t>(payload->size()),
-                                 tape.frames});
+        previous = timestamp;
+        // Scale absolute offsets once, outside the timed producer. Rounding
+        // individual inter-packet intervals would accumulate scheduling drift.
+        const auto due = opts.speed ? (timestamp - first) / opts.speed : 0;
+        tape.arrivals.push_back({static_cast<std::int64_t>(due), tape.bytes.size(),
+                                 static_cast<std::uint32_t>(payload->size()), tape.frames});
         tape.bytes.insert(tape.bytes.end(), payload->begin(), payload->end());
     }
     if (tape.arrivals.empty()) throw std::runtime_error("No matching UDP packets");
+    tape.capture_span_ns = previous - first;
     return tape;
 }
 
@@ -102,14 +109,19 @@ void distribution(std::vector<std::int64_t>& values) {
         std::cout << "null";
         return;
     }
-    std::sort(values.begin(), values.end());
+    // Each successive rank is in the upper partition. Keep its first element
+    // in range because small samples can map several percentiles to one rank.
+    auto first = values.begin();
     const auto percentile = [&](std::size_t permille) {
         // Nearest-rank percentile, including the smallest populations.
         const auto rank = (values.size() / 1000) * permille + (values.size() % 1000 * permille + 999) / 1000;
-        return values[rank - 1];
+        const auto nth = values.begin() + (rank - 1);
+        std::nth_element(first, nth, values.end());
+        first = nth;
+        return *nth;
     };
     std::cout << "{\"p50\":" << percentile(500) << ",\"p99\":" << percentile(990)
-              << ",\"p99_9\":" << percentile(999) << ",\"max\":" << values.back() << '}';
+              << ",\"p99_9\":" << percentile(999) << ",\"max\":" << *std::max_element(first, values.end()) << '}';
 }
 
 struct Ticket {
@@ -156,8 +168,7 @@ int run(Options opts) {
         epoch = now_ns();
         std::size_t published = 0;
         for (std::size_t i = 0; i < tape.arrivals.size(); ++i) {
-            const auto delta = tape.arrivals[i].timestamp - tape.arrivals.front().timestamp;
-            const auto due = epoch + static_cast<std::int64_t>(opts.speed ? delta / opts.speed : 0);
+            const auto due = epoch + tape.arrivals[i].due_offset_ns;
             std::int64_t now;
             do {
                 if (stop.stop_requested()) return;
@@ -217,7 +228,7 @@ int run(Options opts) {
     const bool complete = !dropped && !gaps;
     std::cout << "{\"complete\":" << (complete ? "true" : "false")
               << ",\"speed\":" << opts.speed << ",\"queue_capacity\":" << opts.queue_limit
-              << ",\"capture_span_ns\":" << tape.arrivals.back().timestamp - tape.arrivals.front().timestamp
+              << ",\"capture_span_ns\":" << tape.capture_span_ns
               << ",\"elapsed_ns\":" << end - epoch
               << ",\"pcap_resolution_ns\":" << tape.resolution_ns << ",\"capture_frames\":" << tape.frames
               << ",\"selected_packets\":" << tape.arrivals.size() << ",\"dequeued_packets\":" << received

@@ -258,6 +258,26 @@ void check_rejection(const Bytes& second, unsigned capacity, const char* why) {
     require(!source.consume(completion(1, 1, 1), order(8, 1)), "Failed source resumed");
 }
 
+void test_batch_id_order() {
+    hft::FeedBook book(1, 90, 8);
+    nexus::hw::FpgaBookSource source(book, session, 1, 4);
+    const auto ordered = pair(pair(order(0, 1), order(1, 1)), pair(order(2, 1), order(3, 1)));
+    const auto mixed = pair(pair(order(7, 1), order(5, 1)), pair(order(6, 1), order(4, 1)));
+    require(source.consume(completion(1, 4, 4), ordered) &&
+            source.consume(completion(5, 4, 4), mixed), "Unique batch rejected");
+    const auto fifo = book.export_orders();
+    constexpr std::array expected{0U, 1U, 2U, 3U, 7U, 5U, 6U, 4U};
+    require(fifo.size() == expected.size(), "Incorrect batch size");
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        require(fifo[i].order_id == expected[i], "Duplicate check reordered the FIFO");
+
+    hft::FeedBook empty(1, 90, 4);
+    nexus::hw::FpgaBookSource other(empty, session, 1, 4);
+    const auto repeated = pair(pair(order(7, 1), order(0, 1)), pair(order(4, 1), order(7, 1)));
+    require(!other.consume(completion(1, 4, 4), repeated) && empty.size() == 0 &&
+            other.next_sequence() == 1 && !other.ready(), "Non-adjacent duplicate was committed");
+}
+
 void test_source_recovery() {
     hft::FeedBook book(1, 90, 2);
     nexus::hw::FpgaBookSource source(book, session, 0, 2);
@@ -284,6 +304,7 @@ void test_source_recovery() {
 }  // namespace
 
 int main() {
+    test_batch_id_order();
     test_source_recovery();
     test_lifecycle_transactions();
     test_lifecycle_freshness();

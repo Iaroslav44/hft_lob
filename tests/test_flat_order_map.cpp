@@ -149,6 +149,46 @@ void test_wrapped_cluster_deletion() {
     }
 }
 
+void test_wrapped_rekey() {
+    const auto six = colliding_keys(7, 6, 2);
+    const auto seven = colliding_keys(7, 7, 2);
+    const std::array<std::uint64_t, 5> keys{six[0], seven[0], six[1], 0, seven[1]};
+    // Fill the table to its admission limit. Try every source position and
+    // every new home bucket, including keys probing through the source.
+    for (std::size_t source = 0; source < keys.size(); ++source) {
+        for (std::size_t home = 0; home < 8; ++home) {
+            FlatOrderMap map(4);
+            for (std::size_t i = 0; i < keys.size(); ++i)
+                map.insert(keys[i], static_cast<std::uint32_t>(i + 1));
+            const auto replacement = colliding_keys(7, home, 3)[2];
+            unsigned calls = 0;
+            auto update = [&](std::uint32_t slot) {
+                CHECK(slot == source + 1);
+                return ++calls == 2;
+            };
+            CHECK(!map.try_rekey(replacement, keys[source], update));
+            CHECK(!map.try_rekey(keys[source], keys[source], update));
+            CHECK(!map.try_rekey(keys[source], keys[(source + 1) % keys.size()], update));
+            CHECK(calls == 0);
+            CHECK(!map.try_rekey(keys[source], replacement, update));
+            CHECK(map.get(keys[source]) == source + 1 && !map.get(replacement));
+            CHECK(map.try_rekey(keys[source], replacement, update));
+            CHECK(calls == 2 && map.get(replacement) == source + 1);
+            CHECK(!map.try_insert(keys[source], 11));
+            for (std::size_t i = 0; i < keys.size(); ++i)
+                CHECK(map.get(keys[i]) == (i == source ? 0 : i + 1));
+        }
+    }
+
+    FlatOrderMap one(1);
+    one.insert(17, 0);
+    CHECK(one.try_rekey(17, 0, [](std::uint32_t slot) { return slot == 0; }));
+    one.erase_if(0, [](std::uint32_t) { return false; });
+    CHECK(!one.try_insert(17, 1));
+    one.erase_if(0, [](std::uint32_t slot) { return slot == 0; });
+    CHECK(one.try_insert(17, 1));
+}
+
 void test_churn_and_absent_queries() {
     FlatOrderMap map(1);
     const auto even = colliding_keys(1, 0, 1)[0];
@@ -227,6 +267,19 @@ void test_reference_model() {
         } else if (operation == 2) {
             map.erase(key);
             expected.erase(key);
+        } else if (random & (1ull << 16)) {
+            const auto replacement = keys[(random >> 32) % key_count];
+            const auto found = expected.find(key);
+            const bool admitted = found != expected.end() && !expected.contains(replacement);
+            CHECK(map.try_rekey(key, replacement, [&](std::uint32_t slot) {
+                CHECK(admitted && slot == found->second);
+                return true;
+            }) == admitted);
+            if (admitted) {
+                const auto value = found->second;
+                expected.erase(found);
+                expected.emplace(replacement, value);
+            }
         } else {
             const auto found = expected.find(key);
             CHECK(map.get(key) == (found == expected.end() ? 0 : found->second));
@@ -257,6 +310,7 @@ int main() {
     test_lazy_slot_admission();
     test_collision_update_after_erase();
     test_wrapped_cluster_deletion();
+    test_wrapped_rekey();
     test_churn_and_absent_queries();
     test_constructor_boundaries();
     test_reference_model();

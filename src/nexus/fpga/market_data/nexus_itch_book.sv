@@ -30,11 +30,11 @@ module nexus_itch_book #(
     if (ORDER_BITS < 2 || ORDER_BITS > 16 || PRICE_BITS < 2 || PRICE_BITS > 16)
         initial $fatal(1, "Book address widths must be between 2 and 16");
 
-    localparam [3:0] READY = 0, LOOKUP = 1, REPLACE_LOOKUP = 2,
-                     DECREASE = 3, READ_REPLACEMENT = 4, INCREASE = 5,
-                     FIND_GROUP = 6, READ_BEST = 7, PUBLISH_BEST = 8;
+    localparam [2:0] READY = 0, LOOKUP = 1, REPLACE_LOOKUP = 2,
+                     ADJUST_SOURCE = 3, INCREASE = 4,
+                     READ_BEST = 5, PUBLISH_BEST = 6;
     localparam [3:0] BAD_ORDER = 1, SET_FULL = 2, OUTSIDE_WINDOW = 3;
-    reg [3:0] state;
+    reg [2:0] state;
     reg configured;
     reg [15:0] locate;
     reg [31:0] base_price;
@@ -75,7 +75,9 @@ module nexus_itch_book #(
     reg [31:0] price, qty;
     reg [PRICE_BITS-1:0] tick;
     reg add_order, replace_order, delete_order, buy;
-    reg [31:0] removed_qty;
+    reg removed_best;
+    // A same-price replacement can increase the resting total.
+    reg signed [32:0] shares_to_remove;
 
     typedef struct packed {
         logic [63:0] id;
@@ -164,16 +166,27 @@ module nexus_itch_book #(
     wire [GROUP_BITS-1:0] level_group = level_tick[PRICE_BITS-1:OFFSET_BITS];
     wire [OFFSET_BITS-1:0] level_offset = level_tick[OFFSET_BITS-1:0];
     wire [GROUP_SIZE-1:0] level_mask = occupied[level_buy][level_group * GROUP_SIZE +: GROUP_SIZE];
+    wire [GROUP_SIZE-1:0] other_ticks = level_mask & ~(GROUP_SIZE'(1) << level_offset);
+    // Select the next group in parallel with the level write. A depleted
+    // group leaves the search mask, a replacement destination enters it.
+    wire [GROUPS-1:0] group_bit = GROUPS'(1) << level_group;
+    wire [GROUPS-1:0] search_groups = state == INCREASE ? groups[level_buy] | group_bit :
+                                                        groups[level_buy] & ~group_bit;
+    wire [GROUP_BITS-1:0] next_group = pick_group(search_groups, level_buy);
+    wire same_tick = level_tick == tick;
     wire [QUANTITY_BITS-1:0] current_qty = level_mask[level_offset] ? level_data : '0;
+    wire [QUANTITY_BITS-1:0] debit = QUANTITY_BITS'(shares_to_remove);
     wire [QUANTITY_BITS-1:0] updated_qty = state == INCREASE ? current_qty + QUANTITY_BITS'(qty) :
-                                                              current_qty - QUANTITY_BITS'(removed_qty);
-    wire level_survives = state == INCREASE || current_qty != QUANTITY_BITS'(removed_qty);
+                                                              current_qty - debit;
+    wire level_survives = state == INCREASE || current_qty != debit;
     wire [PRICE_BITS:0] rd_level_addr = state == READ_BEST ? {buy, best_tick} :
                                         state == LOOKUP && !add_order ? {resting.buy, resting.tick} :
                                         {buy, tick};
-    wire read_level = (state == LOOKUP && !replace_order) || state == READ_REPLACEMENT ||
+    // Only a move between different ticks needs a second level read.
+    wire read_level = (state == LOOKUP && !replace_order) ||
+                      (state == ADJUST_SOURCE && replace_order && !same_tick) ||
                       state == READ_BEST || read_replacement;
-    wire update_level = state == INCREASE || state == DECREASE;
+    wire update_level = state == INCREASE || state == ADJUST_SOURCE;
     (* ram_style = "block" *) reg [QUANTITY_BITS-1:0] level_ram [0:2*TICKS-1];
     always @(posedge clk) begin
         if (read_level) begin
@@ -190,14 +203,14 @@ module nexus_itch_book #(
             groups[1] <= 0;
         end else if (update_level) begin
             occupied[level_buy][level_tick] <= level_survives;
-            groups[level_buy][level_group] <= level_survives ||
-                |(level_mask & ~(GROUP_SIZE'(1) << level_offset));
+            groups[level_buy][level_group] <= level_survives || (|other_ticks);
         end
     end
 
-    wire top_valid = buy ? bid_valid : ask_valid;
     wire [31:0] top_price = buy ? bid_price : ask_price;
     wire [31:0] level_price = base_price + 32'(level_tick);
+    // All resting prices share one bounded window, so their low bits are unique.
+    wire at_best = level_price[PRICE_BITS-1:0] == top_price[PRICE_BITS-1:0];
     task automatic set_quote(input present, input [31:0] px, input [QUANTITY_BITS-1:0] size);
         if (buy) begin
             bid_valid <= present;
@@ -259,43 +272,46 @@ module nexus_itch_book #(
                     if (hit || full_set) begin
                         fault <= hit ? BAD_ORDER : SET_FULL;
                         state <= READY;
-                    end else state <= replace_order ? DECREASE : INCREASE;
+                    end else if (replace_order && same_tick) begin
+                        // Fold both legs into one level write after validating the new reference.
+                        shares_to_remove <= shares_to_remove - $signed({1'b0, qty});
+                        state <= qty == shares_to_remove[31:0] ? READY : ADJUST_SOURCE;
+                    end else state <= replace_order ? ADJUST_SOURCE : INCREASE;
                 end else if (!hit || (!replace_order && qty > resting.qty)) begin
                     fault <= BAD_ORDER;
                     state <= READY;
                 end else begin
                     buy <= resting.buy;
-                    removed_qty <= delete_order || replace_order ? resting.qty : qty;
+                    shares_to_remove <= $signed({1'b0, (delete_order || replace_order) ? resting.qty : qty});
                     // Releasing the source slot before the second probe also
                     // permits a rename in a full set. Any failure requires clear.
-                    state <= replace_order ? REPLACE_LOOKUP : DECREASE;
+                    state <= replace_order ? REPLACE_LOOKUP : ADJUST_SOURCE;
                 end
             end
-            DECREASE: begin
-                if (replace_order) state <= READ_REPLACEMENT;
-                else if (level_price == top_price && !level_survives) state <= FIND_GROUP;
-                else begin
-                    if (level_price == top_price) set_quote(1, level_price, updated_qty);
-                    state <= READY;
-                end
-            end
-            READ_REPLACEMENT: state <= INCREASE;
-            INCREASE: begin
-                if (replace_order) state <= FIND_GROUP;
-                else begin
-                    if (!top_valid || (buy ? price >= top_price : price <= top_price))
-                        set_quote(1, price, updated_qty);
-                    state <= READY;
-                end
-            end
-            FIND_GROUP: begin
-                if (groups[buy] == 0) begin
+            ADJUST_SOURCE: begin
+                if (at_best && level_survives)
+                    set_quote(1, top_price, updated_qty);
+                if (replace_order && !same_tick) begin
+                    removed_best <= at_best && !level_survives;
+                    state <= INCREASE;
+                end else if (!at_best || level_survives) state <= READY;
+                else if (!(|other_ticks) && search_groups == 0) begin
                     set_quote(0, 0, 0);
                     state <= READY;
                 end else begin
-                    best_group <= pick_group(groups[buy], buy);
+                    best_group <= (|other_ticks) ? level_group : next_group;
                     state <= READ_BEST;
                 end
+            end
+            INCREASE: begin
+                // The old quote can still be present while a replacement moves the sole order.
+                if (groups[level_buy] == 0 || (buy ? price >= top_price : price <= top_price)) begin
+                    set_quote(1, price, updated_qty);
+                    state <= READY;
+                end else if (replace_order && removed_best) begin
+                    best_group <= next_group;
+                    state <= READ_BEST;
+                end else state <= READY;
             end
             READ_BEST: state <= PUBLISH_BEST;
             PUBLISH_BEST: begin

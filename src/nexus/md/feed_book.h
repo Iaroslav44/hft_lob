@@ -10,6 +10,8 @@
 #include "nexus/md/itch_parser.h"
 #include "nexus/md/order_book.h"
 
+namespace nexus::replay { class Replay; }
+
 namespace hft {
 
 enum class IngestResult : std::uint8_t { Applied, Skipped, Invalid };
@@ -76,6 +78,7 @@ public:
 
 private:
     friend class ChannelBooks;
+    friend class nexus::replay::Replay;
     [[nodiscard]] IngestResult apply_parsed(const ItchOrderEvent& event) noexcept {
         if (event.locate != locate_) return IngestResult::Skipped;
 
@@ -86,25 +89,20 @@ private:
             const auto slot = storage_->ids.extract(event.order_id);
             return storage_->book.remove_order(slot) ? IngestResult::Applied : IngestResult::Invalid;
         }
-        const auto slot = storage_->ids.get(event.order_id);
-        const Order* const order = storage_->book.get_order(slot);
-        if (order == nullptr) return IngestResult::Invalid;
         if (event.type == 'U') {
-            if (contains_id(event.replacement_id)) return IngestResult::Invalid;
-            // Reusing this live slot makes replacement possible even at capacity.
-            // The ID table admits at least capacity() keys, so reinsertion cannot fail.
-            if (!storage_->book.replace_order(slot, event.replacement_id, event.price, event.qty))
-                return IngestResult::Invalid;
-            storage_->ids.erase(event.order_id);
-            (void)storage_->ids.try_insert(event.replacement_id, slot);
-            return IngestResult::Applied;
+            const bool replaced = storage_->ids.try_rekey(event.order_id, event.replacement_id,
+                [&](std::uint32_t slot) noexcept {
+                    return storage_->book.replace_order(slot, event.replacement_id, event.price, event.qty);
+                });
+            return replaced ? IngestResult::Applied : IngestResult::Invalid;
         }
 
-        if (event.qty > order->qty) return IngestResult::Invalid;
-        const bool exhausted = event.qty == order->qty;
-        (void)storage_->book.execute_order(slot, event.qty);
-        if (exhausted) storage_->ids.erase(event.order_id);
-        return IngestResult::Applied;
+        bool applied = false;
+        storage_->ids.erase_if(event.order_id, [&](std::uint32_t slot) noexcept {
+            applied = storage_->book.execute_order(slot, event.qty);
+            return applied && storage_->book.get_order(slot) == nullptr;
+        });
+        return applied ? IngestResult::Applied : IngestResult::Invalid;
     }
 
 public:

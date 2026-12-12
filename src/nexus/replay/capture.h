@@ -17,6 +17,8 @@ namespace nexus::replay {
 using Session = std::array<std::uint8_t, 10>;
 inline constexpr unsigned kMoldHeaderBytes = 20;
 inline constexpr unsigned kMaxDatagramBytes = 65507;
+// Delete is the shortest ITCH book event, with 19 bytes plus the Mold length.
+inline constexpr std::size_t kMaxPacketOrderEvents = kMaxDatagramBytes / 21;
 inline constexpr std::uint16_t kEndSessionCount = 0xffff;
 
 // Each file record holds one complete UDP payload, prefixed by its BE32 size.

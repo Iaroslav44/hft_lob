@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
+#include <vector>
 
 #include "nexus/quant/avx2_vwap.h"
 
@@ -129,6 +130,22 @@ std::uint32_t random_word(std::uint64_t& state) {
     return static_cast<std::uint32_t>((state * 0x2545f4914f6cdd1dULL) >> 32);
 }
 
+void test_block_boundaries() {
+    constexpr std::size_t block = 1U << 16;
+    std::vector<std::uint32_t> prices(2 * block + 8, kMax);
+    std::vector<std::uint32_t> volumes(prices.size(), kMax);
+    check_against_oracle(prices.data(), volumes.data(), prices.size());
+
+    // Make each block contribute a distinct weight, including an unaligned tail.
+    std::uint64_t state = 0xdb8b8a2332aebe35ULL;
+    for (std::size_t i = block; i < prices.size(); ++i) {
+        prices[i] = random_word(state);
+        volumes[i] = random_word(state);
+    }
+    for (const auto n : {block - 1, block, block + 1, block + 8, 2 * block, 2 * block + 7})
+        check_against_oracle(prices.data() + 1, volumes.data(), n);
+}
+
 void test_lengths_alignment_and_oracle() {
     constexpr std::size_t kCount = 1032;
     alignas(32) std::array<std::uint32_t, kCount> prices{};
@@ -163,6 +180,7 @@ void test_lengths_alignment_and_oracle() {
 int main() {
     test_zero_and_floor();
     test_overflow_counterexamples();
+    test_block_boundaries();
     test_lengths_alignment_and_oracle();
     std::puts("VWAP tests passed");
 }

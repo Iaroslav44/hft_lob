@@ -169,6 +169,41 @@ void test_rejections_and_full_replace() {
     CHECK(book.ingest(nullptr, 36) == IngestResult::Invalid);
 }
 
+void test_sparse_replacement_at_capacity() {
+    constexpr auto max = std::numeric_limits<std::uint32_t>::max();
+    FeedBook book(7, 100, 4);
+    CHECK(ingest(book, add(1, 100, 1)) == IngestResult::Applied);
+    CHECK(ingest(book, add(2, max, max, false)) == IngestResult::Applied);
+    CHECK(ingest(book, add(3, max, 5, false, 'F')) == IngestResult::Applied);
+    CHECK(ingest(book, add(4, max, max, false)) == IngestResult::Applied);
+
+    // A middle replacement loses priority. Subsequent tail edits retain
+    // attribution, FIFO links and the full width of the aggregate quantity.
+    CHECK(ingest(book, replace(3, 0, max, max)) == IngestResult::Applied);
+    CHECK(book.best_ask().qty == 3ULL * max);
+    CHECK(ingest(book, replace(0, 5, max, max)) == IngestResult::Applied);
+    CHECK(ingest(book, replace(5, 6, max, 7)) == IngestResult::Applied);
+    CHECK(book.best_ask().qty == 2ULL * max + 7);
+    const auto orders = book.export_orders();
+    CHECK(orders.size() == 4 && orders[1].order_id == 2 && orders[2].order_id == 4);
+    CHECK((orders[3] == RestingOrder{6, max, 7, 0, 1, 0x41424344}));
+    CHECK(!book.contains_id(3) && !book.contains_id(0) && !book.contains_id(5));
+    CHECK(ingest(book, reduce('X', 4, max)) == IngestResult::Applied);
+    CHECK(ingest(book, erase(2)) == IngestResult::Applied);
+    CHECK(book.best_ask().qty == 7 && book.find_order(6)->prev_order_idx == 0);
+    CHECK(ingest(book, replace(6, 0, 500000, 10)) == IngestResult::Applied);
+    CHECK(book.best_ask().price == 500000 && book.best_ask().qty == 10);
+    CHECK(ingest(book, reduce('E', 0, 10)) == IngestResult::Applied);
+    CHECK(!book.best_ask().valid && book.size() == 1);
+
+    // Reopen the dense level after moving its only order out of the band.
+    CHECK(ingest(book, replace(1, 8, max, 2)) == IngestResult::Applied);
+    CHECK(ingest(book, add(9, 100, 3)) == IngestResult::Applied);
+    CHECK(ingest(book, erase(8)) == IngestResult::Applied);
+    CHECK(book.best_bid().price == 100 && book.best_bid().qty == 3);
+    CHECK(book.find_order(9)->prev_order_idx == 0);
+}
+
 void test_informational_extents() {
     struct Format { char type; std::size_t bytes; };
     constexpr Format formats[] = {
@@ -397,6 +432,7 @@ void test_reference_model() {
 int main() {
     test_lifecycle_and_fifo();
     test_rejections_and_full_replace();
+    test_sparse_replacement_at_capacity();
     test_informational_extents();
     test_quotes_bitmap_boundaries();
     test_sparse_page_split_and_recycle();
