@@ -2,7 +2,7 @@
 
 // The schedule selects the A/B lane and sink readiness. Frame bytes come from
 // the accompanying length-prefixed Mold capture, exactly as on the host.
-module bbo_driver;
+module bbo_driver #(parameter bit SPARSE = 0);
     localparam MAX_BYTES = 512;
     reg clk = 0, rst_n = 0;
     always #5 clk = !clk;
@@ -14,7 +14,7 @@ module bbo_driver;
     reg [79:0] cfg_session = "DEMO000001";
     reg [63:0] cfg_next_sequence = 1;
     reg [15:0] cfg_stock_locate = 1;
-    reg [31:0] cfg_price_base = 100;
+    reg [31:0] cfg_price_base = SPARSE ? 0 : 100;
     wire cfg_ready, recovery_needed, caught_up, waiting_for_copy;
     wire [63:0] next_sequence, fault_sequence;
     wire [3:0] book_fault, fault_code;
@@ -26,7 +26,7 @@ module bbo_driver;
     wire [15:0] m_bbo_stock_locate;
 
     nexus_ab_book_top #(.MAX_PACKET_BYTES(MAX_BYTES), .GAP_WAIT_CYCLES(256),
-                        .ORDER_BITS(7), .PRICE_BITS(8)) dut (
+                        .ORDER_BITS(SPARSE ? 12 : 7), .PRICE_BITS(8), .SPARSE(SPARSE)) dut (
         .clk(clk), .rst_n(rst_n), .s_axis_tdata(s_axis_tdata), .s_axis_tkeep(s_axis_tkeep),
         .s_axis_tvalid(s_axis_tvalid), .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
         .s_axis_tready(s_axis_tready), .cfg_valid(cfg_valid), .cfg_ready(cfg_ready),
@@ -111,7 +111,7 @@ module bbo_driver;
     endtask
 
     string input_path, schedule_path, trace_path;
-    reg [63:0] op;
+    reg [95:0] op;
     reg [79:0] arg;
     integer scanned;
     initial begin
@@ -199,6 +199,14 @@ module bbo_driver;
                     while (!recovery_needed) @(negedge clk);
                     if (book_fault !== 1 || fault_sequence !== arg)
                         $fatal(1, "Wrong failing event sequence");
+                end
+                "orders_full", "levels_full": begin
+                    while (!recovery_needed) @(negedge clk);
+                    repeat (10) @(negedge clk);
+                    if (book_fault !== (op == "orders_full" ? 4'd2 : 4'd4) ||
+                        fault_sequence !== arg || next_sequence !== arg ||
+                        caught_up !== 0 || m_bbo_valid !== 0)
+                        $fatal(1, "Book capacity fault changed the committed cursor or quote");
                 end
                 "fault": begin
                     while (!recovery_needed) @(negedge clk);

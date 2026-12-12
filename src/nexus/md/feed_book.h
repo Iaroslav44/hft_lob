@@ -54,6 +54,7 @@ public:
     [[nodiscard]] bool contains_id(std::uint64_t id) const noexcept { return storage_->ids.get(id) != 0; }
     [[nodiscard]] BestQuote best_bid() const noexcept { return storage_->book.best_bid(); }
     [[nodiscard]] BestQuote best_ask() const noexcept { return storage_->book.best_ask(); }
+    [[nodiscard]] BookDepth top10() const noexcept { return storage_->book.top10(); }
 
     // The view expires on any mutation or checkpoint import.
     [[nodiscard]] const Order* find_order(std::uint64_t id) const noexcept {

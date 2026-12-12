@@ -85,6 +85,24 @@ IngestResult ingest(FeedBook& book, const Wire& wire) {
     return book.ingest(wire.data(), wire.size());
 }
 
+// Build full sides from an ascending FIFO checkpoint before truncating.
+void check_depth(const FeedBook& book, const std::vector<RestingOrder>& sorted) {
+    std::vector<hft::DepthLevel> bids, asks;
+    for (const auto& order : sorted) {
+        auto& rows = order.is_buy ? bids : asks;
+        if (rows.empty() || rows.back().price != order.price)
+            rows.push_back({order.price, 0, 0});
+        ++rows.back().orders;
+        rows.back().qty += order.qty;
+    }
+    std::reverse(bids.begin(), bids.end());
+    const auto depth = book.top10();
+    CHECK(depth.bid_count == std::min<std::size_t>(10, bids.size()));
+    CHECK(depth.ask_count == std::min<std::size_t>(10, asks.size()));
+    for (std::size_t i = 0; i < depth.bid_count; ++i) CHECK(depth.bids[i] == bids[i]);
+    for (std::size_t i = 0; i < depth.ask_count; ++i) CHECK(depth.asks[i] == asks[i]);
+}
+
 void unchanged(FeedBook& book, const Wire& wire, IngestResult expected) {
     const auto before = book.export_orders();
     const auto bid = book.best_bid();
@@ -225,8 +243,29 @@ void test_informational_extents() {
     CHECK(ingest(book, extension) == IngestResult::Skipped);
 }
 
+void test_depth_after_queue_changes() {
+    hft::OrderBook book(0, 3);
+    const auto first = book.add_order(1, 0, 4, false);
+    const auto middle = book.add_order(2, 0, 5, false);
+    const auto last = book.add_order(3, 0, 6, false);
+    CHECK(first && middle && last);
+    const auto before = book.top10();
+    CHECK(before.bid_count == 0 && before.ask_count == 1);
+    CHECK((before.asks[0] == hft::DepthLevel{0, 3, 15}));
+    CHECK(book.execute_order(first, 2));
+    CHECK(book.remove_order(middle));
+    CHECK((book.top10().asks[0] == hft::DepthLevel{0, 2, 8}));
+    CHECK(book.replace_order(last, 4, 1000, 1));
+    const auto after = book.top10();
+    CHECK(after.ask_count == 2);
+    CHECK((after.asks[0] == hft::DepthLevel{0, 1, 2}));
+    CHECK((after.asks[1] == hft::DepthLevel{1000, 1, 1}));
+    CHECK(before.asks[0].qty == 15);
+}
+
 void test_quotes_bitmap_boundaries() {
     FeedBook book(7, 0, 512);
+    CHECK(book.top10() == hft::BookDepth{});
     constexpr std::array<std::uint32_t, 15> prices{
         0, 7, 8, 63, 64, 127, 128, 511, 512, 4095, 4096, 99999,
         1'000'000, 1'100'000, std::numeric_limits<std::uint32_t>::max()};
@@ -237,13 +276,16 @@ void test_quotes_bitmap_boundaries() {
     }
     CHECK(ingest(book, add(id++, prices.back(), std::numeric_limits<std::uint32_t>::max())) == IngestResult::Applied);
     CHECK(book.best_bid().qty == std::uint64_t{2} * std::numeric_limits<std::uint32_t>::max());
+    check_depth(book, book.export_orders());
     CHECK(ingest(book, erase(id - 1)) == IngestResult::Applied);
     for (std::size_t i = prices.size(); i != 0; --i) {
+        check_depth(book, book.export_orders());
         CHECK(book.best_bid().price == prices[i - 1]);
         CHECK(ingest(book, erase(static_cast<std::uint64_t>((i - 1) * 2 + 1))) == IngestResult::Applied);
     }
     CHECK(!book.best_bid().valid);
     for (std::size_t i = 0; i < prices.size(); ++i) {
+        check_depth(book, book.export_orders());
         CHECK(book.best_ask().price == prices[i]);
         CHECK(ingest(book, erase(static_cast<std::uint64_t>(i * 2 + 2))) == IngestResult::Applied);
     }
@@ -254,6 +296,7 @@ void test_quotes_bitmap_boundaries() {
     CHECK(ingest(clipped, add(1, maximum, 1)) == IngestResult::Applied);
     CHECK(ingest(clipped, add(2, maximum - 1, 1, false)) == IngestResult::Applied);
     CHECK(clipped.best_bid().price == maximum && clipped.best_ask().price == maximum - 1);
+    check_depth(clipped, clipped.export_orders());
     unchanged(clipped, replace(1, 3, 0, 1), IngestResult::Invalid);
 
     // The first order binds the dense band to [100,102]. Both sparse prices
@@ -265,9 +308,11 @@ void test_quotes_bitmap_boundaries() {
         CHECK(ingest(split, add(3, 99, 1, buy)) == IngestResult::Applied);
         const auto orders = split.export_orders();
         CHECK(orders.size() == 3 && orders[0].price == 99 && orders[1].price == 100 && orders[2].price == 103);
+        check_depth(split, orders);
         CHECK((buy ? split.best_bid() : split.best_ask()).price == (buy ? 103 : 99));
         CHECK(ingest(split, erase(buy ? 2 : 3)) == IngestResult::Applied);
         CHECK((buy ? split.best_bid() : split.best_ask()).price == 100);
+        check_depth(split, split.export_orders());
     }
 }
 
@@ -283,6 +328,7 @@ void test_sparse_page_split_and_recycle() {
         CHECK(book.size() == book.capacity());
         const auto snapshot = book.export_orders();
         CHECK(snapshot.size() == 30 && snapshot.front().price == 0);
+        check_depth(book, snapshot);
         for (unsigned bit = 3; bit < 32; ++bit) CHECK(snapshot[bit - 2].price == (1U << bit));
         for (unsigned bit = 3; bit < 32; ++bit) CHECK(ingest(book, erase(bit)) == IngestResult::Applied);
         const auto last = buy ? book.best_bid() : book.best_ask();
@@ -301,6 +347,7 @@ void test_snapshot_and_dma_add() {
     FeedBook restored(7, 100, 8);
     CHECK(restored.import_orders(canonical));
     CHECK(restored.export_orders() == canonical);
+    CHECK(original.top10() == restored.top10());
     const auto continuation = replace(1, 5, 102, 9);
     CHECK(ingest(original, continuation) == IngestResult::Applied);
     CHECK(ingest(restored, continuation) == IngestResult::Applied);
@@ -424,6 +471,7 @@ void test_reference_model() {
         }
         CHECK(book.best_bid().valid == bid.valid && book.best_bid().price == bid.price && book.best_bid().qty == bid.qty);
         CHECK(book.best_ask().valid == ask.valid && book.best_ask().price == ask.price && book.best_ask().qty == ask.qty);
+        check_depth(book, snapshot);
     }
 }
 
@@ -434,6 +482,7 @@ int main() {
     test_rejections_and_full_replace();
     test_sparse_replacement_at_capacity();
     test_informational_extents();
+    test_depth_after_queue_changes();
     test_quotes_bitmap_boundaries();
     test_sparse_page_split_and_recycle();
     test_snapshot_and_dma_add();

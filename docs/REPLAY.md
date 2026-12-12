@@ -43,7 +43,7 @@ market-data entitlement is required.
 | `--base-price N` | Inclusive price floor; sparse levels cover all higher 32-bit prices; default `0`. |
 | `--capacity N` | Maximum live orders; default `65536`, maximum `MAX_ORDERS - 1`. |
 | `--start-sequence N` | Initial next expected message; default `1`, zero rejected. |
-| `--event-quotes` | Also report BBO after each applied lifecycle event. |
+| `--event-quotes` | Also report lifecycle BBOs and supported market events in wire order. |
 
 A restored snapshot supplies its own locate, capacity, price floor and next
 sequence. Explicit CLI values must match. `--start-sequence` changes the sequence
@@ -51,13 +51,30 @@ baseline of an **empty** book; use `--snapshot-in` to resume a populated book.
 Snapshot output may replace the input snapshot atomically, but cannot alias the
 input or recovery capture, including through symlinks or hard links.
 
-Standard output contains JSON lines. Every line includes `event`, `valid`, the
+Standard output contains JSON lines. Every book-state line includes `event`, `valid`, the
 20-digit hexadecimal session, `session_bound`, `next_sequence`, live `orders`,
 and `bid`/`ask`. A quote is `null` when its side is empty; otherwise it contains
 `price` and the total `quantity` at that level. Normal lines describe state after
 an entire accepted packet. `--event-quotes` adds `event: "event"` lines with the
 exact applied `sequence` and post-event BBO. Empty transport blocks, duplicates,
 other instruments and informational messages do not produce event quotes.
+
+### Trading state and market messages
+
+`R` establishes a ticker, `H` carries its trading state and reason, and
+`h` sets an operational halt or resumption independently for Nasdaq (`Q`),
+BX (`B`) or PSX (`X`). When known, this state travels with book reports.
+`valid` indicates session and sequence integrity. A valid quote can belong
+to a halted stock. A missing or null status is unknown.
+
+With `--event-quotes` the separate `market` record reports the ITCH type,
+locate, wire sequence, exchange timestamp and `feed_current`. In addition
+to the three state-bearing types, it carries system events (`S`), imbalance
+indicators (`I`), non-displayed trades (`P`), crosses (`Q`) and broken
+trade references (`B`). None change displayed orders. A broken-trade
+reference identifies the original match for downstream consumers. The
+reader does not maintain a trade ledger. A rejected packet publishes no
+part of its updates. Repeated prefixes publish no duplicate events.
 
 `valid: false` marks an unbound session, a detected gap, an error, or session end.
 A gap line carries `request_first` and `request_count`, the missing half-open
@@ -140,7 +157,7 @@ framing vectors, JSON output and snapshot
 serialization are offline control-path work; this CLI is not a latency benchmark
 or an allocation-free network receive loop.
 
-## Snapshot version 1
+## Snapshot versions 1 and 2
 
 Snapshots encode logical resting orders, not pool indices, hash buckets or C++
 padding. All multibyte integers are unsigned big-endian. The header is 48 bytes:
@@ -148,7 +165,7 @@ padding. All multibyte integers are unsigned big-endian. The header is 48 bytes:
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 8 | ASCII `NXSBOOK1`. |
-| 8 | 4 | Version, `1`. |
+| 8 | 4 | Version, `1` or `2`. |
 | 12 | 4 | Base price. |
 | 16 | 4 | Order capacity. |
 | 20 | 2 | Stock-locate code. |
@@ -158,6 +175,12 @@ padding. All multibyte integers are unsigned big-endian. The header is 48 bytes:
 | 42 | 1 | Flags: bit 0 session bound, bit 1 session ended; other bits zero. |
 | 43 | 1 | Reserved, zero. |
 | 44 | 4 | Number of resting orders. |
+
+Order-only checkpoints retain the version 1 byte layout, with the first
+order at byte 48. A checkpoint with market state uses version 2. It places
+the raw ticker at bytes 48–55, the reason at 56–59, trading state at 60 and
+operational states in Q/B/X order at 61–63. Zero encodes an unknown code.
+The order array starts at 64. The checksum covers the extension.
 
 Each 24-byte order record contains order ID (8 bytes), price (4), quantity (4),
 buy flag (1), attributed flag (1), four-byte MPID as a big-endian integer (4),

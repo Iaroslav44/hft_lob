@@ -1,6 +1,20 @@
 `timescale 1ns/1ps
 
 module tb_nexus_itch_book;
+    wire dense_done, sparse_done;
+    book_fixture #(.SPARSE(0)) dense(.done(dense_done));
+    book_fixture #(.SPARSE(1)) sparse(.done(sparse_done));
+
+    initial begin
+        wait (dense_done && sparse_done);
+        $display("RTL_TEST_PASS: tb_nexus_itch_book");
+        $finish;
+    end
+
+    initial #100000 $fatal(1, "Book handshake timed out");
+endmodule
+
+module book_fixture #(parameter bit SPARSE = 0) (output reg done);
     reg clk = 0;
     always #5 clk = !clk;
     reg rst_n = 0, clear = 0, s_valid = 0;
@@ -12,7 +26,7 @@ module tb_nexus_itch_book;
     wire [31:0] bid_price, ask_price;
     wire [63:0] bid_qty, ask_qty;
 
-    nexus_itch_book #(.ORDER_BITS(3), .PRICE_BITS(6)) dut (.*);
+    nexus_itch_book #(.ORDER_BITS(3), .PRICE_BITS(6), .SPARSE(SPARSE)) dut (.*);
 
     task automatic configure(input [31:0] base_price);
         @(negedge clk);
@@ -58,6 +72,7 @@ module tb_nexus_itch_book;
     endtask
 
     initial begin
+        done = 0;
         repeat (3) @(negedge clk);
         rst_n = 1;
         configure(0);
@@ -81,9 +96,11 @@ module tb_nexus_itch_book;
         expect_bbo(1, 0, 32'hffffffff, 0, 0, 0);
         apply_event("A", 5, 63, 3, 0, 0, 42);
         apply_event("A", 10, 2, 1, 0, 0, 42);
-        expect_fault(SET_FULL);
+        if (SPARSE) expect_bbo(1, 63, 3, 0, 0, 0);
+        else expect_fault(SET_FULL);
         apply_event("D", 5, 0, 0, 0, 0, 42);
-        expect_fault(SET_FULL);
+        if (SPARSE) expect_bbo(1, 2, 1, 0, 0, 0);
+        else expect_fault(SET_FULL);
 
         configure(32'hffffffe0);
         apply_event("A", 64'h8000000000000000, 32'hffffffff, 3, 0, 0, 42);
@@ -95,6 +112,10 @@ module tb_nexus_itch_book;
 
         configure(1000);
         apply_event("A", 1, 1064, 1, 1, 0, 42);
+        if (SPARSE) begin
+            expect_bbo(1, 1064, 1, 0, 0, 0);
+            apply_event("A", 2, 999, 1, 1, 0, 42);
+        end
         expect_fault(OUTSIDE_WINDOW);
         configure(1000);
         apply_event("X", 5, 0, 1, 0, 0, 42);
@@ -118,9 +139,25 @@ module tb_nexus_itch_book;
         apply_event("A", 0, 1000, 1, 0, 0, 42);
         apply_event("A", 0, 1005, 4, 1, 0, 42);
         expect_fault(BAD_ORDER);
-        $display("RTL_TEST_PASS: tb_nexus_itch_book");
-        $finish;
+        if (SPARSE) begin
+            // Fill the last row. Price 70 wraps to row zero and must still
+            // aggregate after deletion opens a hole in its home row.
+            configure(0);
+            for (integer i = 0; i < 8; i = i + 1)
+                apply_event("A", i, (i * 9) ^ 7, 1, 0, 0, 42);
+            apply_event("A", 8, 70, 3, 0, 0, 42);
+            apply_event("D", 0, 0, 0, 0, 0, 42);
+            apply_event("A", 9, 70, 8, 0, 0, 42);
+            for (integer i = 1; i < 8; i = i + 1)
+                apply_event("D", i, 0, 0, 0, 0, 42);
+            expect_bbo(0, 0, 0, 1, 70, 11);
+            apply_event("U", 9, 0, 5, 0, 10, 42);
+            expect_bbo(0, 0, 0, 1, 0, 5);
+            apply_event("D", 10, 0, 0, 0, 0, 42);
+            expect_bbo(0, 0, 0, 1, 70, 3);
+            apply_event("D", 8, 0, 0, 0, 0, 42);
+            expect_bbo(0, 0, 0, 0, 0, 0);
+        end
+        done = 1;
     end
-
-    initial #100000 $fatal(1, "Book handshake timed out");
 endmodule

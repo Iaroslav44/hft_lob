@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +36,20 @@ struct BestQuote {
     bool valid{};
     std::uint32_t price{};
     std::uint64_t qty{};
+};
+
+struct DepthLevel {
+    std::uint32_t price{};
+    std::uint32_t orders{};
+    std::uint64_t qty{};
+    bool operator==(const DepthLevel&) const = default;
+};
+
+struct BookDepth {
+    using Side = std::array<DepthLevel, 10>;
+    Side bids{}, asks{};
+    std::size_t bid_count{}, ask_count{};
+    bool operator==(const BookDepth&) const = default;
 };
 
 // Single-instrument, single-threaded book with FIFO queues at each price level.
@@ -165,6 +180,15 @@ public:
     [[nodiscard]] BestQuote best_bid() const noexcept { return best(true); }
     [[nodiscard]] BestQuote best_ask() const noexcept { return best(false); }
 
+    // Count orders only on the requested levels. Keep the update path free
+    // of extra counters and avoid loading the order pool for singletons.
+    [[nodiscard]] BookDepth top10() const noexcept {
+        BookDepth result;
+        result.bid_count = fill_depth<true>(result.bids);
+        result.ask_count = fill_depth<false>(result.asks);
+        return result;
+    }
+
     // Checkpoint traversal: ascending price, bid before ask, then level FIFO.
     // The caller must not mutate the book during traversal.
     template <class Visitor>
@@ -176,6 +200,19 @@ public:
     }
 
 private:
+    template<bool Buy>
+    std::size_t fill_depth(BookDepth::Side& rows) const noexcept {
+        std::size_t count = 0;
+        levels_.for_each_best<Buy>([&](std::uint32_t price, const SparsePriceLevels::Level& level) {
+            std::uint32_t orders = 1;
+            for (auto idx = level.head; idx != level.tail; idx = orders_[idx].next_order_idx)
+                ++orders;
+            rows[count++] = {price, orders, level.qty};
+            return count < rows.size();
+        });
+        return count;
+    }
+
     OrderBook(std::byte* storage, std::uint32_t base_price, std::uint32_t capacity) noexcept
         : orders_(::new (storage) Order[static_cast<std::size_t>(capacity) + 1]),
           base_price_(base_price), capacity_(capacity),

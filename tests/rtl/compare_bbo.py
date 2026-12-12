@@ -15,11 +15,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_replay import add, cancel, capture, common, delete, execute, packet, replace
 
 
-def host(directory, reference, packets, recovery=(), fault=False):
+def host(directory, reference, packets, recovery=(), fault=False, *, base_price=100, capacity=128):
     source = directory / "reference.mold"
     source.write_bytes(capture(*packets))
-    command = [reference, "--input", source, "--locate", "1", "--base-price", "100",
-               "--capacity", "128", "--start-sequence", "1"]
+    command = [reference, "--input", source, "--locate", "1", "--base-price", str(base_price),
+               "--capacity", str(capacity), "--start-sequence", "1"]
     if recovery:
         repair = directory / "recovery.mold"
         repair.write_bytes(capture(*recovery))
@@ -218,7 +218,7 @@ def reset_during_packet(directory, reference, simulator):
                current_at=dict.fromkeys(range(len(replay)), 1))
 
 
-def generated(directory, reference, simulator):
+def generated(directory, reference, simulator, *, sparse=False):
     rng = random.Random(0x49544348)
     quantities = {}
     sequence = 1
@@ -231,7 +231,8 @@ def generated(directory, reference, simulator):
             free = sorted(set(range(48)) - quantities.keys())
             kind = rng.choice("AAFECXDU") if free and quantities else ("A" if free else "D")
             qty = rng.randrange(1, 1 << 32)
-            price = rng.choice([100, 355, 215, 250, rng.randint(100, 355)])
+            price = (rng.choice([0, 1, 0xffffffff, 0x80000000, rng.getrandbits(32)]) if sparse
+                     else rng.choice([100, 355, 215, 250, rng.randint(100, 355)]))
             if kind in "AF":
                 order = rng.choice(free)
                 quantities[order] = qty
@@ -257,7 +258,49 @@ def generated(directory, reference, simulator):
         sequence += len(messages)
     s.step("drain", len(s.datagrams))
     s.step("settle", sequence)
-    s.simulate(directory, simulator, host(directory, reference, s.datagrams))
+    s.simulate(directory, simulator, host(directory, reference, s.datagrams, base_price=0 if sparse else 100))
+
+
+def sparse_collisions(directory, reference, simulator):
+    # Both eleven-bit projections XOR to zero. Each successive price also
+    # folds to row zero, displacing the ninth and tenth levels into row one.
+    ids = [(n << 22) | ((n ^ (n << 1)) << 11) | (n << 1) for n in range(13)]
+    maximum = (1 << 32) - 1
+    events = [add(ids[n], maximum, n * 33) for n in range(10)]
+    events += [
+        delete(ids[0]),                           # Free a home slot in both tables.
+        execute(ids[9], 7),                       # The best is still in overflow.
+        add(ids[10], maximum, 9 * 33),            # Must find the displaced level.
+        replace(ids[9], ids[11], 2, 9 * 33),      # Reuse the released CAM entry.
+        replace(ids[11], ids[9], 2, 9 * 33),      # Reference-only move.
+        replace(ids[10], ids[0], 4, maximum),
+        replace(ids[0], ids[10], 13, 0),          # Reselect the next best.
+        delete(ids[9]),                           # Last order at the displaced best.
+        add(ids[11], 99, 0, False),
+    ]
+    schedule = Schedule()
+    for seq, event in enumerate(events, 1):
+        schedule.send(packet(seq, event))
+        schedule.step("drain", seq)
+    expected = host(directory, reference, schedule.datagrams, base_price=0)
+    seq = len(events) + 1
+    schedule.send(packet(seq, add(ids[12], 1, maximum)))
+    schedule.step("orders_full", seq)
+    schedule.simulate(directory, simulator, expected)
+
+
+def sparse_capacity(directory, reference, simulator):
+    schedule = Schedule()
+    for first in range(0, 256, 8):
+        schedule.send(packet(first + 1, *(add(n, 3, n * 10001) for n in range(first, first + 8))))
+        schedule.step("drain", len(schedule.datagrams))
+    # A move can reuse its own slot. A distinct ask also fits when bids are full.
+    schedule.send(packet(257, replace(255, 256, 11, 0xffffffff), add(257, 2, 0, False)))
+    schedule.step("drain", len(schedule.datagrams))
+    expected = host(directory, reference, schedule.datagrams, base_price=0, capacity=512)
+    schedule.send(packet(259, add(258, 2, 1)))
+    schedule.step("levels_full", 259)
+    schedule.simulate(directory, simulator, expected)
 
 
 def timed_edges(directory, reference, simulator, s):
@@ -347,16 +390,30 @@ def main():
     ivl = resolve_tool("IVERILOG", "iverilog", REPOSITORY / ".tools/iverilog/usr/bin/iverilog")
     vvp = resolve_tool("VVP", "vvp", REPOSITORY / ".tools/iverilog/usr/bin/vvp")
     rtl = REPOSITORY / "src/nexus/fpga"
-    binary = output / "bbo.vvp"
-    run([ivl, *compiler_arguments(ivl), "-g2012", "-Wall", "-s", "bbo_driver", "-o", binary,
-         *sorted(rtl.glob("*.sv")), *sorted((rtl / "market_data").glob("*.sv")),
-         Path(__file__).resolve().parent / "differential/bbo_driver.sv"], output / "compile.log")
-    simulator = [vvp, binary]
+    def compile_driver(directory, sparse):
+        binary = directory / "bbo.vvp"
+        run([ivl, *compiler_arguments(ivl), "-g2012", "-Wall", "-s", "bbo_driver",
+             f"-Pbbo_driver.SPARSE={int(sparse)}", "-o", binary,
+             *sorted(rtl.glob("*.sv")), *sorted((rtl / "market_data").glob("*.sv")),
+             Path(__file__).resolve().parent / "differential/bbo_driver.sv"], directory / "compile.log")
+        return [vvp, binary]
+
+    simulator = compile_driver(output, False)
     for scenario in (lifecycle, fault_and_rebuild, conflicting_end, reset_during_packet, generated):
         directory = output / scenario.__name__
         directory.mkdir(exist_ok=True)
         scenario(directory, args.reference.resolve(), simulator)
         print(f"PASS {scenario.__name__}", flush=True)
+    sparse_output = output / "sparse"
+    sparse_output.mkdir(exist_ok=True)
+    sparse_simulator = compile_driver(sparse_output, True)
+    for scenario in (lifecycle, fault_and_rebuild, reset_during_packet, generated,
+                     sparse_collisions, sparse_capacity):
+        directory = sparse_output / scenario.__name__
+        directory.mkdir(exist_ok=True)
+        options = {"sparse": True} if scenario is generated else {}
+        scenario(directory, args.reference.resolve(), sparse_simulator, **options)
+        print(f"PASS sparse/{scenario.__name__}", flush=True)
     measurements = {}
     for per_packet, max_latency, max_interval in ((1, 6, 8), (4, 15, 22)):
         directory = output / f"burst_{per_packet}"

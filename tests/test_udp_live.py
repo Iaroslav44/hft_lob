@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import selectors
 import socket
@@ -12,8 +13,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
-from test_replay import SESSION, add, cancel, capture, checksum, delete, packet
+from test_replay import SESSION, add, cancel, capture, checksum, common, delete, packet
 
 
 class LiveTests(unittest.TestCase):
@@ -39,6 +41,50 @@ class LiveTests(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
                     process.communicate()
+
+    def test_glimpse_snapshot_boundary(self):
+        def frame(payload):
+            return struct.pack(">H", len(payload)) + payload
+
+        def spin(messages, expected=0):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+                server.bind(("127.0.0.1", 0))
+                server.listen()
+                server.settimeout(3)
+                endpoint = "127.0.0.1:" + str(server.getsockname()[1])
+                def drive(send):
+                    send("a", packet(5, cancel(8, 3)))
+                    conn, _ = server.accept()
+                    with conn:
+                        conn.settimeout(3)
+                        request = conn.recv(54, socket.MSG_WAITALL)
+                        self.assertEqual(request[:3], b"\x004L")
+                        self.assertEqual(request[19:49], b" " * 29 + b"1")
+                        body = frame(b"A" + b"SNAP000123" + b"1".rjust(20)) + frame(b"H")
+                        body += b"".join(frame(b"S" + message) for message in messages)
+                        conn.sendall(body[:1])
+                        conn.sendall(body[1:29])
+                        conn.sendall(body[29:])
+                with patch.dict(os.environ, HFT_GLIMPSE_USER="local",
+                                HFT_GLIMPSE_PASSWORD=os.urandom(4).hex()):
+                    return self.interact(["--glimpse", endpoint, "--gap-ms", 20, "--max-packets", 1,
+                                          "--snapshot-wait-ms", 2500, "--event-quotes"], drive, expected)[0]
+
+        directory = common("R") + b"DEMO    " + bytes(20)
+        status = common("H") + b"DEMO    H T1  "
+        cursor = b"G" + b"5".rjust(20)
+        rows = spin([directory, status, add(8, attributed=True), add(9, price=90), cursor])
+        self.assertEqual([(r["next_sequence"], r["bid"]["quantity"]) for r in rows
+                          if r["event"] == "quote"], [(6, 7)])
+        self.assertEqual(rows[-1]["books"][0]["trading_state"], "H")
+        self.assertEqual(next(r["trading_state"] for r in rows if r["event"] == "quote"), "H")
+        self.assertEqual(rows[-1]["restored_snapshots"], 1)
+        for bad in ([directory, add(8)], [add(8), cursor], [directory, add(8), add(8), cursor],
+                    [directory, add(8), b"G" + b"0".rjust(20)]):
+            rows = spin(bad, expected=2)
+            self.assertFalse(any(r["event"] == "quote" for r in rows))
+            self.assertFalse(rows[-1]["valid"])
+            self.assertEqual(rows[-1]["restored_snapshots"], 0)
 
     def test_line_health_idle_and_clean_stop(self):
         def drive(send):
@@ -83,6 +129,47 @@ class LiveTests(unittest.TestCase):
         quotes = [r for r in rows if r["event"] == "quote"]
         self.assertEqual([(q["next_sequence"], q["bid"]["quantity"]) for q in quotes], [(6, 4)])
         self.assertTrue(state["valid"])
+
+    def test_default_window_absorbs_more_than_32_future_datagrams(self):
+        datagrams = [("a", packet(i, add(i))) for i in range(3, 36)]
+        datagrams.append(("a", packet(1, add(1), add(2))))
+        state, _ = self.run_live(datagrams, "--gap-ms", 1000)
+        self.assertEqual((state["peak_pending"], state["next_sequence"], state["books"][0]["orders"]),
+                         (33, 36, 35))
+
+    def test_early_request_preserves_retries_during_a_b_burst(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(1)
+            endpoint = "127.0.0.1:" + str(server.getsockname()[1])
+            def drive(send):
+                for i in (1, *range(3, 36)):
+                    for line in ("a", "b"):
+                        send(line, packet(i, add(i)))
+                raw, peer = server.recvfrom(256)
+                self.assertEqual(raw, SESSION + struct.pack(">QH", 2, 1))
+                server.sendto(packet(2, add(2)), peer)
+            rows, _ = self.interact(["--recovery-server", endpoint, "--gap-ms", 2000,
+                                     "--retry-ms", 1000, "--max-packets", 68], drive)
+        state = rows[-1]
+        self.assertEqual((state["early_requests"], state["requests"], state["healed"],
+                          state["next_sequence"], state["books"][0]["orders"]), (1, 1, 1, 36, 35))
+        self.assertGreaterEqual(state["peak_pending"], 16)
+
+    def test_future_heartbeat_triggers_message_threshold_without_a_slot(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(1)
+            endpoint = "127.0.0.1:" + str(server.getsockname()[1])
+            def drive(send):
+                send("a", packet(5))
+                raw, peer = server.recvfrom(256)
+                self.assertEqual(raw, SESSION + struct.pack(">QH", 1, 4))
+                server.sendto(packet(1, *(add(i) for i in range(1, 5))), peer)
+            rows, _ = self.interact(["--recovery-server", endpoint, "--gap-ms", 2000,
+                                     "--repair-at", 64, "--gap-messages", 4, "--max-packets", 1], drive)
+        state = rows[-1]
+        self.assertEqual((state["early_requests"], state["peak_pending"], state["next_sequence"]), (1, 0, 5))
 
     def test_retransmission_retries_and_fails_closed(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:

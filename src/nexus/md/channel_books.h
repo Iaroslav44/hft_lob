@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "nexus/md/feed_book.h"
+#include "nexus/md/market_event.h"
 #include "nexus/replay/capture.h"
 #include "nexus/replay/snapshot.h"
 
@@ -47,6 +49,8 @@ class ChannelBooks {
         FeedBook staged;
         FeedBook visible;
         BestQuote last_bid{}, last_ask{};
+        MarketState market{};
+        MarketState staged_market{};
         bool dirty{};
         explicit Books(BookConfig c) : staged(c.locate, c.base_price, c.capacity),
                                        visible(c.locate, c.base_price, c.capacity) {}
@@ -54,6 +58,10 @@ class ChannelBooks {
     struct RoutedEvent {
         Books* books;
         ItchOrderEvent event;
+    };
+    struct MarketUpdate {
+        MarketEvent info;
+        MarketState after;
     };
 
 public:
@@ -76,12 +84,16 @@ public:
                     !books->visible.load_initial_orders(s.orders))
                     throw std::invalid_argument("Incompatible channel checkpoint");
                 session_ = s.session;
+                if (!s.market.valid_codes()) throw std::invalid_argument("Invalid checkpoint status");
+                books->market = s.market;
+                books->staged_market = s.market;
             }
             routes_[config.locate] = books.get();
             books_.push_back(std::move(books));
         }
         scratch_.messages.reserve(nexus::replay::kMaxDatagramBytes / 2);
         events_.resize(nexus::replay::kMaxPacketOrderEvents);
+        market_events_.reserve(nexus::replay::kMaxDatagramBytes / 14);
         dirty_.reserve(configs.size());
         changes_.reserve(configs.size());
     }
@@ -96,6 +108,14 @@ public:
             b->last_bid = b->visible.best_bid();
             b->last_ask = b->visible.best_ask();
         }
+    }
+    void set_market_listener(MarketListener listener, void* context) noexcept {
+        market_listener_ = listener;
+        market_context_ = context;
+    }
+    [[nodiscard]] const MarketState& market(std::uint16_t locate) const {
+        if (!routes_[locate]) throw std::out_of_range("Unsubscribed book locate");
+        return routes_[locate]->market;
     }
     [[nodiscard]] std::uint64_t next_sequence() const noexcept { return next_; }
     [[nodiscard]] bool ended() const noexcept { return ended_; }
@@ -118,6 +138,7 @@ public:
         result.session_bound = true;
         result.ended = ended_;
         result.orders = b.export_orders();
+        result.market = market(locate);
         return result;
     }
 
@@ -183,6 +204,7 @@ private:
     }
     void inherit_quote_listener(const ChannelBooks& previous) noexcept {
         set_quote_listener(previous.listener_, previous.context_);
+        set_market_listener(previous.market_listener_, previous.market_context_);
     }
     void mark_dirty(Books& b) noexcept {
         if (!b.dirty) {
@@ -235,17 +257,44 @@ private:
         required_ = std::max(required_, boundary);
         if (bind_session) session_ = p.session;
     }
+    [[noreturn]] void reject_itch(std::uint64_t sequence) {
+        // A second feed can repair a malformed copy. Discard any directory
+        // bindings tentatively established by this datagram.
+        for (const auto& [info, after] : market_events_) {
+            if (!info.persistent()) continue;
+            auto& b = *routes_[info.locate()];
+            b.staged_market = b.market;
+        }
+        throw InvalidItch("Invalid ITCH at sequence " + std::to_string(sequence));
+    }
     ChannelResult consume_packet(const Packet& p) {
         if (failed_) throw std::runtime_error("Channel requires a fresh checkpoint");
         event_count_ = 0;
+        market_events_.clear();
         for (std::size_t i = 0; i < p.messages.size(); ++i) {
             const auto bytes = p.messages[i];
             if (bytes.empty()) continue;
             ItchOrderEvent event;
             const auto result = parse_itch_order_event(reinterpret_cast<const char*>(bytes.data()), bytes.size(), event);
-            if (result == ItchParseResult::Invalid) throw InvalidItch("Invalid ITCH at sequence " + std::to_string(p.first + i));
+            if (result == ItchParseResult::Invalid) reject_itch(p.first + i);
             if (result == ItchParseResult::Parsed && p.first <= next_ && p.first + i >= next_) {
-                route_event(event);
+                if (auto* b = routes_[event.locate]) {
+                    if ((event.type == 'A' || event.type == 'F') &&
+                        !matches_stock(b->staged_market.symbol, reinterpret_cast<const char*>(bytes.data()) + 24))
+                        reject_itch(p.first + i);
+                    events_[event_count_++] = {b, event};
+                }
+            } else if (result == ItchParseResult::Skipped) {
+                const MarketEvent info{bytes, p.first + i};
+                if (!info.supported() || (!info.persistent() && !market_listener_)) continue;
+                if (info.type() != 'S' && !routes_[info.locate()]) continue;
+                if (!info.valid_fields()) reject_itch(info.sequence);
+                if (p.first > next_ || info.sequence < next_) continue;
+                MarketState system{};
+                auto& state = info.type() == 'S' ? system : routes_[info.locate()]->staged_market;
+                if (info.persistent() && !matches_stock(state.symbol, info.data() + 11)) reject_itch(info.sequence);
+                info.apply(state);
+                market_events_.push_back({info, state});
             }
         }
         observe(p);
@@ -258,12 +307,22 @@ private:
         if (p.first + p.count <= next_) return ChannelResult::Duplicate;
         if (!apply_events()) throw std::runtime_error("Invalid ITCH book transition; channel requires a fresh checkpoint");
         next_ = p.first + p.count;
+        // A checkpoint taken from any callback must contain the entire packet.
+        // The callback argument still reflects the state at that wire event.
+        for (const auto& [info, after] : market_events_)
+            if (info.persistent()) routes_[info.locate()]->market = after;
+        if (market_listener_)
+            for (const auto& [info, after] : market_events_)
+                market_listener_(market_context_, info, after, valid());
         return ChannelResult::Committed;
     }
 
     std::vector<Books*> routes_;
     std::vector<std::unique_ptr<Books>> books_;
     std::vector<RoutedEvent> events_;
+    std::vector<MarketUpdate> market_events_;
+    MarketListener market_listener_{};
+    void* market_context_{};
     std::size_t event_count_{};
     std::vector<Books*> dirty_;
     std::vector<QuoteChange> changes_;

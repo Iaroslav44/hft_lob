@@ -1,6 +1,8 @@
 # HFT Market Data Pipeline
 
-A C++20 market data project with ITCH order books, capture replay, redundant UDP feeds and a single-instrument FPGA order book. The FPGA can publish best bid and ask directly from the two feeds. The two-thread benchmark measures a separate synthetic Add Order workload. On Windows, build and run inside WSL Linux.
+A C++20 and SystemVerilog market data project for Nasdaq TotalView-ITCH. It builds order books from historical sessions or redundant live feeds. The FPGA can publish packet-consistent best bids and asks for multiple instruments before any CPU handoff. On Windows, build and run inside WSL Linux.
+
+The [theoretical hardware model](docs/HARDWARE_MODEL.md) covers an AMD Alveo UL3524 and an EPYC 9575F server. With four Adds per packet, a 10 GbE link carries at most **21.01 million unique updates per second** for that frame format. The model separates wire time, book service, queue assumptions and CPU costs. The two-thread benchmark below covers a separate synthetic Add workload.
 
 ## Repository layout
 
@@ -56,7 +58,9 @@ See [file format, checkpoints and recovery](docs/REPLAY.md) for replaying from a
 | Entry point | What it measures or verifies |
 |---|---|
 | [`hft_capture_bench`](docs/CAPTURE_BENCH.md) | Replay Ethernet PCAP and measure latency at the changed-quote callback, queue drops and the slowest frame |
-| [`hft_live`](docs/LIVE.md) | Receive two UDP lines, publish changed quotes, track freshness and recover missing ranges over unicast |
+| [`hft_live`](docs/LIVE.md) | Receive UDP via sockets or DPDK, merge A/B copies, request missing ranges and recover books via GLIMPSE |
+| [`hft_history`](docs/HISTORY.md) | Replay a raw or gzip-compressed BinaryFILE session, select tickers, size books and export ten levels per side |
+| [BBO stream for DMA](docs/FPGA_ORDER_BOOK.md#optional-bbo-stream-for-dma) | Send a coherent image as one 64-byte AXI beat per instrument and validate the complete frame in C++ |
 | [`hft_wire_probe`](docs/WIRE_PROBE.md) | Match the triggering A/B datagram's RX timestamp to the TX timestamp of the resulting quote reply |
 | [`udp_bursts.py`](benchmarks/udp_bursts.py) | Compare UDP batch sizes 1, 8 and 32 on loopback using quiet-line send-to-callback latency during bursts |
 | [Streaming and redundant FPGA ingress](docs/STREAMING_INGRESS.md) | Compare cycle latency with legacy ingress and exercise late frame errors, overlaps and output backpressure |
@@ -179,6 +183,10 @@ and compare its cursor, BBO and FIFO with direct ITCH replay at each packet
 completion. Run `ctest --test-dir build-fpga -R lifecycle -V` for the two
 version 2 comparisons. See [packet completion and host ownership](docs/FPGA_COMPLETION.md)
 and [streaming ingress](docs/STREAMING_INGRESS.md).
+
+`nexus_multi_book_top` routes a shared A/B feed to independent books with a common
+packet cursor. Its optional sparse profile indexes full-width prices and has
+an overflow table for colliding order references.
 
 `nexus_ab_book_top` applies those lifecycle updates on the FPGA for one selected
 stock locate. Each confirmed quote carries both sides, their aggregate resting

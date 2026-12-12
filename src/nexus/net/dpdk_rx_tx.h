@@ -1,13 +1,19 @@
 #pragma once
 #include "dpdk_rx.h"
 
+#ifdef HFT_DPDK
 namespace nexus::net {
 
 class DpdkRxTx : public DpdkRxPoller {
 public:
-    DpdkRxTx(std::uint16_t port_id, std::uint16_t queue_id) : DpdkRxPoller(port_id, queue_id) {}
-    
-    // extern "C" uint16_t rte_eth_tx_burst(uint16_t port_id, uint16_t queue_id, struct rte_mbuf **tx_pkts, uint16_t nb_pkts);
+    using DpdkRxPoller::DpdkRxPoller;
+
+    // Requires a separately configured TX queue. The caller retains the
+    // unsent suffix starting at the returned index.
+    std::uint16_t transmit(rte_mbuf** packets, std::uint16_t count) const noexcept {
+        return rte_eth_tx_burst(port_id_, queue_id_, packets, count);
+    }
 };
 
 } // namespace nexus::net
+#endif

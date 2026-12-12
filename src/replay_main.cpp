@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -129,6 +130,7 @@ public:
                 throw std::runtime_error("Snapshot cannot initialize the book");
         }
         events_.reserve(kMaxPacketOrderEvents);
+        market_.reserve(kMaxDatagramBytes / 14);
     }
 
     std::uint64_t next() const noexcept { return state_.next_sequence; }
@@ -157,28 +159,38 @@ public:
             throw std::runtime_error("End-of-session sequence precedes committed state");
         const bool duplicate = consumed != 0 && consumed >= packet.count;
         const auto skip = static_cast<std::size_t>(std::min<std::uint64_t>(consumed, packet.messages.size()));
-        // A retransmitted prefix still has to be valid wire data. Its book
-        // transitions already ran at their original position in the stream.
-        for (std::size_t i = 0; i < skip; ++i) {
-            const auto message = packet.messages[i];
-            hft::ItchOrderEvent ignored;
-            if (!message.empty() && hft::parse_itch_order_event(
-                    reinterpret_cast<const char*>(message.data()), message.size(), ignored) ==
-                    hft::ItchParseResult::Invalid)
-                throw std::runtime_error("Invalid ITCH message at sequence " + std::to_string(packet.first + i));
-        }
-        // Keep only validated mutations. Skipped records still occupy wire
-        // sequence numbers and must not shift the cursor reported for a quote.
+        // Validate the retransmitted prefix without replaying its transitions.
         events_.clear();
-        for (std::size_t i = skip; i != packet.messages.size(); ++i) {
+        market_.clear();
+        auto symbol = state_.market.symbol;
+        for (std::size_t i = 0; i != packet.messages.size(); ++i) {
             const auto message = packet.messages[i];
             if (message.empty()) continue;
             hft::ItchOrderEvent order;
             const auto parsed = hft::parse_itch_order_event(
                 reinterpret_cast<const char*>(message.data()), message.size(), order);
-            if (parsed == hft::ItchParseResult::Skipped) continue;
-            const auto result = parsed == hft::ItchParseResult::Invalid ?
-                hft::IngestResult::Invalid : staging_.apply_parsed(order);
+            if (parsed == hft::ItchParseResult::Invalid)
+                throw std::runtime_error("Invalid ITCH message at sequence " + std::to_string(packet.first + i));
+            if (parsed == hft::ItchParseResult::Skipped) {
+                const hft::MarketEvent info{message, packet.first + i};
+                if (!info.supported() || (!info.persistent() && !event_quotes_)) continue;
+                if (info.type() != 'S' && info.locate() != state_.locate) continue;
+                if (!info.valid_fields())
+                    throw std::runtime_error("Invalid ITCH status at sequence " + std::to_string(info.sequence));
+                if (i < skip) continue;
+                if (info.persistent()) {
+                    if (!hft::matches_stock(symbol, info.data() + 11))
+                        throw std::runtime_error("ITCH symbol mismatch at sequence " + std::to_string(info.sequence));
+                    std::memcpy(symbol.data(), info.data() + 11, symbol.size());
+                }
+                market_.push_back(info);
+                continue;
+            }
+            if (i < skip) continue;
+            if (order.locate == state_.locate && (order.type == 'A' || order.type == 'F') &&
+                !hft::matches_stock(symbol, reinterpret_cast<const char*>(message.data()) + 24))
+                throw std::runtime_error("ITCH symbol mismatch at sequence " + std::to_string(packet.first + i));
+            const auto result = staging_.apply_parsed(order);
             if (result == hft::IngestResult::Invalid)
                 throw std::runtime_error("Invalid ITCH message or book transition at sequence " +
                                          std::to_string(packet.first + i));
@@ -200,7 +212,18 @@ public:
             emit(terminal ? "end" : "heartbeat");
             return;
         }
+        auto info = market_.begin();
+        const auto publish_before = [&](std::uint64_t limit) {
+            while (info != market_.end() && info->sequence < limit) {
+                info->apply(state_.market);
+                if (event_quotes_)
+                    hft::write_market_event(&std::cout, *info, state_.market,
+                                            state_.session_bound && !stale_ && !state_.ended);
+                ++info;
+            }
+        };
         for (const auto& event : events_) {
+            publish_before(event.sequence);
             if (committed_.apply_parsed(event.order) != hft::IngestResult::Applied)
                 throw std::logic_error("Replay staging invariant failed");
             if (event_quotes_) {
@@ -209,6 +232,7 @@ public:
             }
         }
         state_.next_sequence = packet.first + packet.count;
+        publish_before(state_.next_sequence);
         emit("packet");
     }
 
@@ -221,6 +245,7 @@ public:
                   << ",\"next_sequence\":" << next() << ",\"orders\":" << committed_.size();
         quote("bid", committed_.best_bid());
         quote("ask", committed_.best_ask());
+        if (state_.market != hft::MarketState{}) hft::write_market_state(std::cout, state_.market);
         if (sequence) std::cout << ",\"sequence\":" << *sequence;
         if (missing_end)
             std::cout << ",\"request_first\":" << next()
@@ -261,6 +286,7 @@ private:
     hft::FeedBook committed_;
     hft::FeedBook staging_;
     std::vector<PendingEvent> events_;
+    std::vector<hft::MarketEvent> market_;
     bool stale_{false};
     bool event_quotes_{false};
 };

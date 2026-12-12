@@ -6,7 +6,8 @@ module nexus_ab_book_top #(
     parameter integer GAP_WAIT_CYCLES = 256,
     parameter bit TRUST_ABORT_HEADER = 0,
     parameter integer ORDER_BITS = 8,
-    parameter integer PRICE_BITS = 8
+    parameter integer PRICE_BITS = 8,
+    parameter bit SPARSE = 0
 ) (
     input  wire clk, rst_n,
     input  wire [127:0] s_axis_tdata,
@@ -75,7 +76,7 @@ module nexus_ab_book_top #(
         .fault_sequence(ingress_fault_sequence), .next_sequence()
     );
 
-    nexus_itch_book #(.ORDER_BITS(ORDER_BITS), .PRICE_BITS(PRICE_BITS)) book (
+    nexus_itch_book #(.ORDER_BITS(ORDER_BITS), .PRICE_BITS(PRICE_BITS), .SPARSE(SPARSE)) book (
         .clk(clk), .rst_n(rst_n), .clear(configure),
         .cfg_locate(cfg_stock_locate), .cfg_base_price(cfg_price_base),
         .s_record(record), .s_valid(record_valid), .s_ready(record_ready),

@@ -2,8 +2,10 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
+#include "nexus/hw/fpga_bbo.h"
 #include "nexus/hw/xdma_bridge.h"
 
 namespace nexus::hls {
@@ -43,6 +45,42 @@ void test_reference_kernel() {
     CHECK(outputs[1] == 0.0F && outputs[2] == 0.0F);
 }
 
+void test_bbo_image() {
+    using namespace nexus::hw;
+    constexpr FpgaSession session{'S','E','S','S','I','O','N','0','0','1'};
+    constexpr std::array<std::uint16_t, 2> locates{7, 9};
+    std::array<std::uint8_t, kFpgaBboBytes * 2> wire{};
+    for (std::size_t lane = 0; lane < locates.size(); ++lane) {
+        auto* p = wire.data() + lane * kFpgaBboBytes;
+        std::memcpy(p, session.data(), session.size());
+        p[10] = 1;
+        p[11] = lane ? 6 : 5;
+        p[12] = locates[lane];
+        p[14] = lane;
+        p[15] = 2;
+        p[16] = 25;
+        p[24] = 3;
+        p[56] = 1;
+    }
+    wire[40] = 11;
+    wire[64 + 36] = 99;
+    wire[64 + 52] = 1;
+    FpgaBboImage<2> image;
+    CHECK(decode_fpga_bbo(wire, session, locates, 3, 1, 24, image));
+    CHECK(image.next_sequence == 25 && image.current_at_capture);
+    CHECK(image.quotes[0].bid_price == 0 && image.quotes[0].bid_qty == 11);
+    CHECK(image.quotes[1].ask_price == 99 && image.quotes[1].ask_qty == (1ULL << 32));
+    CHECK(!decode_fpga_bbo(std::span(wire).first<64>(), session, locates, 3, 1, 24, image));
+    CHECK(!decode_fpga_bbo(wire, session, locates, 3, 1, 26, image));
+    wire[40] = 7;
+    for (const auto field : {0, 10, 11, 12, 14, 15, 16, 24, 32, 40, 56}) {
+        wire[64 + field] ^= 8;
+        CHECK(!decode_fpga_bbo(wire, session, locates, 3, 1, 24, image));
+        CHECK(image.quotes[0].bid_qty == 11);
+        wire[64 + field] ^= 8;
+    }
+}
+
 void test_descriptor_owner() {
     // Host-only descriptor smoke; /dev/null supplies no XDMA or DMA semantics.
     nexus::hw::XdmaBridge bridge("/dev/null", "/dev/null");
@@ -66,5 +104,6 @@ void test_descriptor_owner() {
 int main() {
     test_reference_kernel();
     test_descriptor_owner();
+    test_bbo_image();
     std::puts("FPGA host reference tests passed; no board or DMA transaction exercised");
 }

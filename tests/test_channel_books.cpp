@@ -51,6 +51,48 @@ void atomic_channel() {
           "Late invalid transition escaped staging");
     rejected([&]{ books.consume(frame(6, {add(1, 10)})); }, "Poisoned staging reused");
 }
+void market_publication() {
+    hft::ChannelBooks books(configs);
+    Bytes directory(39), halt(25), venue(21);
+    directory[0] = 'R';
+    halt[0] = 'H';
+    venue[0] = 'h';
+    for (auto* message : {&directory, &halt, &venue}) {
+        (*message)[2] = 1;
+        std::memcpy(message->data() + 11, "MOLD    ", 8);
+    }
+    halt[19] = 'H';
+    venue[19] = 'B';
+    venue[20] = 'H';
+    struct Context {
+        hft::ChannelBooks& books;
+        unsigned calls{};
+    } result{books};
+    books.set_market_listener([](void* p, const hft::MarketEvent& event,
+                                 const hft::MarketState& state, bool current) noexcept {
+        auto& c = *static_cast<Context*>(p);
+        ++c.calls;
+        check(current && event.sequence == c.calls, "Market event cursor mismatch");
+        check(state.operational[1] == (event.type() == 'h' ? 'H' : 0), "Wrong event state");
+        const auto snapshot = c.books.checkpoint(1);
+        check(snapshot.next_sequence == 5 && snapshot.market.operational[1] == 'H' &&
+              snapshot.orders.size() == 1, "Partial checkpoint escaped a market callback");
+    }, &result);
+    books.consume(frame(1, {directory, halt, venue, add(1, 5)}));
+    check(result.calls == 3 && books.market(1).trading == 'H', "Market state lost");
+
+    hft::ChannelBooks other(configs);
+    hft::DualFeed feed(other, 2, budget);
+    auto wrong = directory;
+    wrong[11] = 'Z';
+    check(!feed.push(hft::FeedLine::A, frame(1, {wrong, halt}), now), "Mixed symbols accepted");
+    check(feed.push(hft::FeedLine::B, frame(1, {directory, halt}), now) && feed.valid(),
+          "Malformed copy poisoned the replacement ticker");
+    feed.note_receive_loss(hft::FeedLine::A, now);
+    hft::ChannelBooks incompatible(configs, 3);
+    incompatible.consume(frame(3, {wrong}));
+    rejected([&]{ feed.restore(incompatible, now, true); }, "Snapshot changed the stock directory");
+}
 void packet_publication() {
     struct Result {
         unsigned calls{};
@@ -120,6 +162,76 @@ void bounded_reorder() {
     check(!timer.expired(now) && timer.expired(now + budget), "Gap timeout boundary incorrect");
     rejected([&]{ timer.push(hft::FeedLine::B, frame(1, {add(1, 1)}), now + budget); }, "Expired gap healed silently");
 }
+void early_repair_thresholds() {
+    hft::ChannelBooks books(configs);
+    hft::DualFeed feed(books, 4, budget);
+    const auto later = frame(3, {add(1, 3)});
+    feed.push(hft::FeedLine::A, later, now);
+    feed.push(hft::FeedLine::B, later, now);
+    check(!feed.repair_pressure(2, 4), "Redundant copy advanced repair pressure");
+    feed.push(hft::FeedLine::A, frame(4, {add(1, 4)}), now + budget / 2);
+    check(feed.repair_pressure(2, 10) && feed.repair_pressure(4, 4) &&
+          !feed.repair_pressure(3, 5) && feed.deadline() == now + budget,
+          "Repair threshold or original deadline changed");
+    feed.push(hft::FeedLine::B, frame(1, {add(1, 1), add(1, 2)}), now + budget / 2);
+    check(!feed.repair_pressure(1, 1) && feed.valid(), "Healed gap still requires repair");
+    feed.push(hft::FeedLine::B, frame(13, {}), now + budget);
+    check(feed.repair_pressure(4, 8) && !feed.repair_pressure(1, 9),
+          "Heartbeat did not advance only the message frontier");
+    feed.hold_for_checkpoint();
+    check(!feed.repair_pressure(1, 1), "Checkpoint handoff triggered another request");
+}
+void bounded_checkpoint_tail() {
+    hft::ChannelBooks books(configs);
+    hft::DualFeed feed(books, 2, budget);
+    feed.note_receive_loss(hft::FeedLine::A, now);
+    feed.hold_for_checkpoint();
+    Bytes status(25);
+    status[0] = 'H';
+    status[2] = 1;
+    status[19] = '?';
+    check(!feed.push(hft::FeedLine::A, frame(3, {status}), now) && feed.stats().peak_pending == 0,
+          "Malformed trading status entered the checkpoint tail");
+    for (auto seq : {3u, 4u, 5u, 2u, 5u})
+        feed.push(hft::FeedLine::A, frame(seq, {add(1, seq)}), now);
+    feed.push(hft::FeedLine::B, frame(6, {}, true), now);
+    check(feed.stats().handoff_discards == 3 && feed.stats().duplicates == 1 &&
+          feed.stats().peak_pending == 2 && !feed.valid(), "Checkpoint failed to retain the latest bounded tail");
+    hft::ChannelBooks replacement(configs, 4);
+    replacement.consume(frame(4, {}));
+    feed.restore(replacement, now, true);
+    const auto range = feed.missing_range();
+    check(!feed.valid() && range && range->first == 4 && range->count == 1,
+          "A discarded prefix was published without repair");
+    feed.push(hft::FeedLine::Repair, frame(4, {add(1, 4)}), now);
+    check(!feed.waiting() && books.ended() && books.next_sequence() == 6 && books.book(1).contains_id(5),
+          "Checkpoint repair lost a held payload or end marker");
+
+    hft::ChannelBooks terminal(configs);
+    hft::DualFeed one(terminal, 1, budget);
+    one.note_receive_loss(hft::FeedLine::A, now);
+    one.hold_for_checkpoint();
+    one.push(hft::FeedLine::A, frame(4, {}, true), now);
+    one.push(hft::FeedLine::B, frame(3, {add(1, 3)}), now);
+    hft::ChannelBooks at_end(configs, 4);
+    at_end.consume(frame(4, {}));
+    one.restore(at_end, now, true);
+    check(terminal.ended() && !one.waiting() && one.stats().handoff_discards == 1,
+          "Late data displaced the only end marker");
+
+    hft::ChannelBooks overlap(configs);
+    hft::DualFeed ranges(overlap, 1, budget);
+    ranges.note_receive_loss(hft::FeedLine::A, now);
+    ranges.hold_for_checkpoint();
+    ranges.push(hft::FeedLine::A, frame(5, {add(1, 5), add(1, 6), add(1, 7)}), now);
+    ranges.push(hft::FeedLine::B, frame(6, {add(1, 6)}), now);
+    ranges.push(hft::FeedLine::B, frame(5, {add(1, 5)}), now);
+    hft::ChannelBooks spin(configs, 5);
+    spin.consume(frame(5, {}));
+    ranges.restore(spin, now, true);
+    check(ranges.valid() && overlap.next_sequence() == 8 && overlap.book(1).size() == 3,
+          "A shorter copy displaced the complete retained range");
+}
 void partial_repair_and_slot_reuse() {
     hft::ChannelBooks books(configs);
     hft::DualFeed feed(books, 4, budget);
@@ -178,10 +290,13 @@ void snapshot_subscription_boundary() {
 
 int main() {
     atomic_channel();
+    market_publication();
     packet_publication();
     overlap_and_repair();
     terminal_and_corruption();
     bounded_reorder();
+    early_repair_thresholds();
+    bounded_checkpoint_tail();
     partial_repair_and_slot_reuse();
     unknown_extent();
     snapshot_subscription_boundary();

@@ -146,7 +146,8 @@ private:
         pages_.release(page);
     }
 
-    // Left-to-right iteration needs one pending right subtree per price bit.
+    // Ordered traversal needs at most one deferred subtree per price bit.
+    template<bool Descending = false>
     class Cursor {
         const SparsePriceLevels& tree_;
         std::uint32_t deferred_[32 - page_bits];
@@ -154,8 +155,8 @@ private:
         void descend(std::uint32_t link) noexcept {
             while (link & branch_tag) {
                 const auto& b = tree_.branches_[link ^ branch_tag];
-                deferred_[depth_++] = b.child[1];
-                link = b.child[0];
+                deferred_[depth_++] = b.child[!Descending];
+                link = b.child[Descending];
             }
             page = link;
         }
@@ -278,9 +279,43 @@ public:
         return &dense_[tick * 2 + side];
     }
 
+    // The visitor returns false once it has enough levels on this side.
+    template<bool Buy, class Visitor>
+    void for_each_best(Visitor&& visit) const {
+        constexpr unsigned side = !Buy;
+        auto words = occupied_words_[side];
+        const auto visit_dense = [&] {
+            const Level* levels = dense_;
+            while (words) {
+                const auto word = take_bit<Buy>(words);
+                auto ticks = occupied_ticks_[side][word];
+                while (ticks) {
+                    const auto tick = word * 64 + take_bit<Buy>(ticks);
+                    if (!visit(static_cast<std::uint32_t>(dense_base_ + tick),
+                               levels[2 * tick + side])) return false;
+                }
+            }
+            return true;
+        };
+
+        // Drain the contiguous band once, between the two sparse ranges.
+        for (Cursor<Buy> cursor(*this, side); cursor.page; cursor.advance()) {
+            const auto& page = pages_[cursor.page];
+            auto offsets = page.occupied;
+            while (offsets) {
+                const auto offset = take_bit<Buy>(offsets);
+                const auto price = (page.key << page_bits) | offset;
+                if (words && (Buy ? price < dense_base_ : price >= dense_base_) &&
+                    !visit_dense()) return;
+                if (!visit(price, levels_[page.levels[offset]])) return;
+            }
+        }
+        if (words) visit_dense();
+    }
+
     template<class Visitor>
     void for_each(Visitor&& visit) const {
-        Cursor bid(*this, 0), ask(*this, 1);
+        Cursor<> bid(*this, 0), ask(*this, 1);
         bool dense_pending = (occupied_words_[0] | occupied_words_[1]) != 0;
         while (bid.page || ask.page) {
             const auto key = std::min(bid.key(), ask.key());
@@ -304,6 +339,19 @@ public:
     }
 
 private:
+    template<bool Descending, class UInt>
+    static unsigned take_bit(UInt& mask) noexcept {
+        if constexpr (Descending) {
+            const auto bit = static_cast<unsigned>(std::bit_width(mask) - 1);
+            mask ^= UInt{1} << bit;
+            return bit;
+        } else {
+            const auto bit = std::countr_zero(mask);
+            mask &= mask - 1;
+            return static_cast<unsigned>(bit);
+        }
+    }
+
     template<class Visitor>
     void for_each_dense(Visitor& visit) const {
         const Level* levels = dense_;

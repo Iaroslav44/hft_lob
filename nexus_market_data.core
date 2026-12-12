@@ -16,7 +16,17 @@ parameters:
     datatype: int
     paramtype: vlogparam
     default: 8
-    description: Base-two logarithm of the on-chip price window
+    description: Base-two logarithm of the number of price slots per side
+  SPARSE:
+    datatype: int
+    paramtype: vlogparam
+    default: 0
+    description: Select dense price window (0) or sparse full-width price directory (1)
+  LANES:
+    datatype: int
+    paramtype: vlogparam
+    default: 2
+    description: Number of distinct stock locates on the shared channel
 filesets:
   rtl:
     file_type: systemVerilogSource
@@ -28,7 +38,10 @@ filesets:
       - src/nexus/fpga/nexus_streaming_mold_ingress.sv
       - src/nexus/fpga/nexus_ab_mold_ingress.sv
       - src/nexus/fpga/market_data/nexus_itch_book.sv
+      - src/nexus/fpga/market_data/nexus_bbo_axis.sv
+      - src/nexus/fpga/market_data/nexus_book_monitor.sv
       - src/nexus/fpga/nexus_ab_book_top.sv
+      - src/nexus/fpga/nexus_multi_book_top.sv
 targets:
   default:
     filesets: [rtl]
@@ -55,4 +68,12 @@ targets:
   redundant_book:
     filesets: [rtl]
     toplevel: nexus_ab_book_top
-    parameters: [ORDER_BITS, PRICE_BITS]
+    parameters: [ORDER_BITS, PRICE_BITS, SPARSE]
+  multi_book:
+    filesets: [rtl]
+    toplevel: nexus_multi_book_top
+    parameters: [LANES, ORDER_BITS, PRICE_BITS, SPARSE]
+  bbo_axis:
+    filesets: [rtl]
+    toplevel: nexus_bbo_axis
+    parameters: [LANES]

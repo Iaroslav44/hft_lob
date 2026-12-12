@@ -12,7 +12,10 @@ foreach nexus_source {
     nexus_streaming_mold_ingress.sv
     nexus_ab_mold_ingress.sv
     market_data/nexus_itch_book.sv
+    market_data/nexus_bbo_axis.sv
+    market_data/nexus_book_monitor.sv
     nexus_ab_book_top.sv
+    nexus_multi_book_top.sv
 } {
     read_verilog -sv [file join $nexus_rtl_root $nexus_source]
 }

@@ -12,7 +12,7 @@ enum class FeedLine { A, B, Repair };
 struct DualFeedStats {
     std::uint64_t datagrams[3]{};
     std::uint64_t duplicates{}, rejected{}, gaps{}, healed{}, healed_with_alternate{};
-    std::uint64_t max_stale_ns{};
+    std::uint64_t max_stale_ns{}, handoff_discards{};
     std::size_t peak_pending{};
 };
 
@@ -39,7 +39,14 @@ public:
     }
     [[nodiscard]] const DualFeedStats& stats() const noexcept { return stats_; }
     [[nodiscard]] bool waiting() const noexcept { return gap_since_.has_value(); }
+    [[nodiscard]] bool window_full() const noexcept { return order_.size() == pending_.size(); }
     [[nodiscard]] bool expired(Time now) const noexcept { return waiting() && now >= deadline_; }
+    // A heartbeat advances the observed frontier without occupying a slot.
+    // Duplicate payloads and repeated heartbeats cannot increase either bound.
+    [[nodiscard]] bool repair_pressure(std::size_t packets, std::uint64_t messages) const noexcept {
+        return waiting() && !hold_ && channel_.required_ > channel_.next_ &&
+               (order_.size() >= packets || channel_.required_ - channel_.next_ >= messages);
+    }
     [[nodiscard]] bool valid() const noexcept { return channel_.valid(); }
     [[nodiscard]] std::optional<Time> deadline() const noexcept {
         if (gap_since_) return deadline_;
@@ -84,6 +91,9 @@ public:
             if (!other || other->visible.capacity() != existing.capacity() ||
                 other->visible.base_price() != existing.base_price())
                 throw std::runtime_error("Recovery checkpoint subscription differs");
+            if (other->market.symbol != StockSymbol{} &&
+                !matches_stock(entry->market.symbol, other->market.symbol.data()))
+                throw std::runtime_error("Recovery checkpoint stock directory differs");
         }
         replacement.required_ = std::max(replacement.required_, channel_.required_);
         replacement.terminal_ = channel_.terminal_;
@@ -121,18 +131,24 @@ public:
         if (hold_) {
             // The provider is preparing a snapshot at a cursor we do not know
             // yet. Retain live ranges from the request until the snapshot swap.
+            const bool may_overlap = packet_.first < channel_.required_;
             channel_.observe(packet_);
-            for (const auto msg : packet_.messages) {
+            for (std::size_t i = 0; i < packet_.messages.size(); ++i) {
+                const auto msg = packet_.messages[i];
+                if (msg.empty()) continue;
                 ItchOrderEvent event;
-                if (!msg.empty() && parse_itch_order_event(reinterpret_cast<const char*>(msg.data()), msg.size(), event)
-                                        == ItchParseResult::Invalid) {
+                const auto parsed = parse_itch_order_event(reinterpret_cast<const char*>(msg.data()), msg.size(), event);
+                const MarketEvent info{msg, packet_.first + i};
+                if (parsed == ItchParseResult::Invalid ||
+                    (parsed == ItchParseResult::Skipped && info.persistent() &&
+                     channel_.routes_[info.locate()] && !info.valid_fields())) {
                     ++stats_.rejected;
                     return false;
                 }
             }
             if (packet_.count == nexus::replay::kEndSessionCount ||
                 (packet_.count != 0 && packet_.first + packet_.count > before))
-                retain(bytes);
+                retain(bytes, may_overlap);
             return true;
         }
         ChannelResult result;
@@ -181,6 +197,7 @@ private:
 
     struct Pending {
         std::uint64_t first{};
+        std::uint16_t count{};
         bool end_marker{};
         std::vector<std::uint8_t> bytes;
     };
@@ -194,7 +211,7 @@ private:
         repair_used_ = false;
         ++stats_.gaps;
     }
-    void retain(std::span<const std::uint8_t> bytes) {
+    void retain(std::span<const std::uint8_t> bytes, bool may_overlap = false) {
         // Only packets with the same first sequence can be identical. Check
         // these even at capacity so a redundant copy cannot exhaust the window.
         auto pos = std::lower_bound(order_.begin(), order_.end(), packet_.first,
@@ -209,14 +226,46 @@ private:
             }
             if (std::tie(entry.end_marker, *it) > std::tie(end, first_free_)) pos = it + 1;
         }
-        if (first_free_ == pending_.size())
-            channel_.fail("Redundant feed window exhausted; restore a trusted checkpoint");
-        auto& slot = pending_[first_free_];
+        auto id = first_free_;
+        if (id == pending_.size()) {
+            if (!hold_) channel_.fail("Redundant feed window exhausted; restore a trusted checkpoint");
+            // A fresh spin may outlast the window. Keep its most recent tail
+            // while required_ still covers every omitted sequence. The end
+            // marker sorts ahead of all legal data in this reverse index.
+            ++stats_.handoff_discards;
+            auto victim = order_.end() - 1;
+            if (!end) {
+                const auto until = packet_.first + packet_.count;
+                // Repacketisation can put a later start inside an older,
+                // longer range. Retain the covering interval in either order.
+                if (may_overlap) {
+                    for (auto it = order_.begin(); it != order_.end(); ++it) {
+                        const auto& old = pending_[*it];
+                        if (old.end_marker) continue;
+                        const auto old_until = old.first + old.count;
+                        if (old.first <= packet_.first && old_until >= until) return;
+                        if (packet_.first <= old.first && until >= old_until) victim = it;
+                    }
+                }
+                const auto& old = pending_[*victim];
+                if (old.end_marker || until < old.first + old.count) return;
+            }
+            id = *victim;
+            order_.erase(victim);
+            pos = std::partition_point(order_.begin(), order_.end(), [&](auto existing) {
+                const auto& old = pending_[existing];
+                return std::tie(old.first, old.end_marker, existing) > std::tie(packet_.first, end, id);
+            });
+        }
+        auto& slot = pending_[id];
         slot.first = packet_.first;
+        slot.count = packet_.count;
         slot.end_marker = end;
         slot.bytes.assign(bytes.begin(), bytes.end());
-        order_.insert(pos, first_free_);
-        do { ++first_free_; } while (first_free_ < pending_.size() && !pending_[first_free_].bytes.empty());
+        order_.insert(pos, id);
+        if (id == first_free_) {
+            do { ++first_free_; } while (first_free_ < pending_.size() && !pending_[first_free_].bytes.empty());
+        }
         stats_.peak_pending = std::max(stats_.peak_pending, order_.size());
     }
     void drain() {
@@ -225,9 +274,15 @@ private:
             auto& slot = pending_[id];
             if (slot.first > channel_.next_sequence()) return;
             nexus::replay::parse_packet(slot.bytes, packet_);
-            const auto result = channel_.consume_packet(packet_);
-            if (result == ChannelResult::Duplicate) ++stats_.duplicates;
-            if (result == ChannelResult::End) unknown_loss_ = false;
+            try {
+                const auto result = channel_.consume_packet(packet_);
+                if (result == ChannelResult::Duplicate) ++stats_.duplicates;
+                if (result == ChannelResult::End) unknown_loss_ = false;
+            } catch (const InvalidItch&) {
+                // An earlier directory entry may expose a ticker mismatch
+                // only now. Keep the frontier and allow a good copy to heal it.
+                ++stats_.rejected;
+            }
             slot.bytes.clear();
             first_free_ = std::min(first_free_, id);
             order_.pop_back();

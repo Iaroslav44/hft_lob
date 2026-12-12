@@ -19,6 +19,7 @@
 #include "nexus/core/flat_hash_map.h"
 #include "nexus/core/platform.h"
 #include "nexus/md/feed_book.h"
+#include "nexus/md/market_event.h"
 
 namespace nexus::replay {
 
@@ -31,12 +32,14 @@ struct Snapshot {
     bool session_bound{false};
     bool ended{false};
     std::vector<hft::RestingOrder> orders;
+    hft::MarketState market{};
 };
 
 namespace snapshot_detail {
 inline constexpr std::array<std::uint8_t, 8> magic{'N', 'X', 'S', 'B', 'O', 'O', 'K', '1'};
 inline constexpr std::size_t header_size = 48;
 inline constexpr std::size_t record_size = 24;
+inline constexpr std::size_t market_size = 16;
 inline constexpr std::uint32_t maximum_capacity = static_cast<std::uint32_t>(hft::MAX_ORDERS - 1);
 
 inline void append(std::vector<std::uint8_t>& out, std::uint64_t value, unsigned bytes) {
@@ -67,7 +70,8 @@ inline void validate(const Snapshot& state) {
         throw std::runtime_error("Snapshot order capacity is invalid");
     if (state.next_sequence == 0)
         throw std::runtime_error("Snapshot sequence zero is invalid");
-    if (!state.session_bound && (state.ended || !state.orders.empty() ||
+    if (!state.market.valid_codes()) throw std::runtime_error("Invalid snapshot trading state");
+    if (!state.session_bound && (state.ended || !state.orders.empty() || state.market != hft::MarketState{} ||
         state.session != std::array<std::uint8_t, 10>{}))
         throw std::runtime_error("Unbound snapshot contains session state");
     if (state.orders.empty()) return;
@@ -98,10 +102,12 @@ inline void validate(const Snapshot& state) {
 inline std::vector<std::uint8_t> encode_snapshot(const Snapshot& state) {
     snapshot_detail::validate(state);
     std::vector<std::uint8_t> out;
-    const auto body_size = snapshot_detail::header_size + state.orders.size() * snapshot_detail::record_size;
+    const bool metadata = state.market != hft::MarketState{};
+    const auto first_order = snapshot_detail::header_size + (metadata ? snapshot_detail::market_size : 0);
+    const auto body_size = first_order + state.orders.size() * snapshot_detail::record_size;
     out.reserve(body_size + 8);
     out.insert(out.end(), snapshot_detail::magic.begin(), snapshot_detail::magic.end());
-    snapshot_detail::append(out, 1, 4);
+    snapshot_detail::append(out, metadata ? 2 : 1, 4);
     snapshot_detail::append(out, state.base_price, 4);
     snapshot_detail::append(out, state.capacity, 4);
     snapshot_detail::append(out, state.locate, 2);
@@ -111,9 +117,16 @@ inline std::vector<std::uint8_t> encode_snapshot(const Snapshot& state) {
     snapshot_detail::append(out, (state.session_bound ? 1U : 0U) | (state.ended ? 2U : 0U), 1);
     snapshot_detail::append(out, 0, 1);
     snapshot_detail::append(out, state.orders.size(), 4);
+    if (metadata) {
+        const auto& m = state.market;
+        out.insert(out.end(), m.symbol.begin(), m.symbol.end());
+        out.insert(out.end(), m.reason.begin(), m.reason.end());
+        out.push_back(static_cast<std::uint8_t>(m.trading));
+        out.insert(out.end(), m.operational.begin(), m.operational.end());
+    }
     // Size the whole record area once. Bytes 22 and 23 stay zero.
     out.resize(body_size);
-    auto* record = reinterpret_cast<char*>(out.data() + snapshot_detail::header_size);
+    auto* record = reinterpret_cast<char*>(out.data() + first_order);
     for (const auto& order : state.orders) {
         hft::store_be(record, order.order_id);
         hft::store_be(record + 8, order.price);
@@ -132,7 +145,8 @@ inline Snapshot decode_snapshot(std::span<const std::uint8_t> data) {
         !std::equal(snapshot_detail::magic.begin(), snapshot_detail::magic.end(), data.begin()))
         throw std::runtime_error("Invalid snapshot magic or truncated header");
     std::size_t offset = 8;
-    if (snapshot_detail::read(data, offset, 4) != 1)
+    const auto version = snapshot_detail::read(data, offset, 4);
+    if (version != 1 && version != 2)
         throw std::runtime_error("Unsupported snapshot version");
     Snapshot result;
     result.base_price = static_cast<std::uint32_t>(snapshot_detail::read(data, offset, 4));
@@ -149,13 +163,22 @@ inline Snapshot decode_snapshot(std::span<const std::uint8_t> data) {
     result.session_bound = (flags & 1) != 0;
     result.ended = (flags & 2) != 0;
     const auto count = snapshot_detail::read(data, offset, 4);
+    const auto first_order = snapshot_detail::header_size + (version == 2 ? snapshot_detail::market_size : 0);
     if (result.capacity > snapshot_detail::maximum_capacity || count > result.capacity ||
-        data.size() != snapshot_detail::header_size + count * snapshot_detail::record_size + 8)
+        data.size() != first_order + count * snapshot_detail::record_size + 8)
         throw std::runtime_error("Invalid snapshot extent");
     std::size_t checksum_offset = data.size() - 8;
     if (snapshot_detail::read(data, checksum_offset, 8) !=
         snapshot_detail::checksum(data.first(data.size() - 8)))
         throw std::runtime_error("Snapshot checksum mismatch");
+    if (version == 2) {
+        auto& m = result.market;
+        for (auto& c : m.symbol) c = static_cast<char>(data[offset++]);
+        for (auto& c : m.reason) c = static_cast<char>(data[offset++]);
+        m.trading = static_cast<char>(data[offset++]);
+        for (auto& c : m.operational) c = static_cast<char>(data[offset++]);
+        if (m == hft::MarketState{}) throw std::runtime_error("Empty snapshot metadata");
+    }
     result.orders.reserve(static_cast<std::size_t>(count));
     for (std::uint64_t i = 0; i != count; ++i) {
         hft::RestingOrder order{};
@@ -179,7 +202,7 @@ inline Snapshot read_snapshot(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input) throw std::runtime_error("Cannot open snapshot");
     const auto size = input.tellg();
-    constexpr auto limit = snapshot_detail::header_size +
+    constexpr auto limit = snapshot_detail::header_size + snapshot_detail::market_size +
         static_cast<std::size_t>(snapshot_detail::maximum_capacity) *
             snapshot_detail::record_size + 8;
     if (size < 0 || static_cast<std::uint64_t>(size) > limit)

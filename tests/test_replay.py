@@ -59,7 +59,8 @@ def checksum(data):
 
 def snapshot_orders(data):
     count = struct.unpack_from(">I", data, 44)[0]
-    return [struct.unpack_from(">QIIBBIH", data, 48 + index * 24) for index in range(count)]
+    start = 64 if struct.unpack_from(">I", data, 8)[0] == 2 else 48
+    return [struct.unpack_from(">QIIBBIH", data, start + index * 24) for index in range(count)]
 
 
 class ReplayTests(unittest.TestCase):
@@ -91,6 +92,43 @@ class ReplayTests(unittest.TestCase):
         rows, _ = self.run_replay(capture(packet(1)))
         self.assertFalse(rows[0]["valid"])
         self.assertTrue(rows[-1]["valid"] and rows[-1]["session_bound"])
+
+    def test_trading_state_is_transactional_and_resumable(self):
+        path = self.root / "market.snap"
+        halt = common("H") + b"DEMO    H T1  "
+        resume = common("H") + b"DEMO    T     "
+        venue = common("h") + b"DEMO    XH"
+        rows, _ = self.run_replay(capture(packet(1, halt, add(3), venue), packet(2, add(3), venue)),
+                                  "--event-quotes", "--snapshot-out", path)
+        self.assertEqual([r["sequence"] for r in rows if r["event"] in ("market", "event")], [1, 2, 3])
+        self.assertEqual(rows[-1]["operational"]["X"], "H")
+        self.assertTrue(rows[-1]["valid"])
+        self.assertEqual(rows[-1]["trading_state"], "H")
+        self.assertEqual(path.read_bytes()[8:12], struct.pack(">I", 2))
+        self.assertEqual(snapshot_orders(path.read_bytes())[0][0], 3)
+        rows, _ = self.run_replay(capture(packet(4, resume, delete(999))), "--snapshot-in", path,
+                                  "--event-quotes", expected=2)
+        self.assertFalse(any(r["event"] == "market" for r in rows))
+        self.assertEqual((rows[-1]["trading_state"], rows[-1]["reason"]), ("H", "T1"))
+        rows, _ = self.run_replay(capture(packet(4, resume)), "--snapshot-in", path)
+        self.assertEqual(rows[-1]["trading_state"], "T")
+        self.assertIsNone(rows[-1]["reason"])
+        damaged = bytearray(path.read_bytes()[:-8])
+        damaged[60] = ord("Z")
+        path.write_bytes(damaged + checksum(damaged))
+        self.run_replay(b"", "--snapshot-in", path, expected=2)
+
+    def test_market_prints_do_not_affect_displayed_liquidity(self):
+        messages = [common("S", 0) + b"O", common("R") + b"DEMO    " + bytes(20),
+                    common("I") + struct.pack(">QQc8sIIIcc", 12, 7, b"B", b"DEMO    ", 9, 8, 7, b"O", b"A"),
+                    common("P") + struct.pack(">QcI8sIQ", 0, b"B", 3, b"DEMO    ", 54, 77),
+                    common("Q") + struct.pack(">Q8sIQc", 7, b"DEMO    ", 51, 78, b"C"),
+                    common("B") + struct.pack(">Q", 77)]
+        rows, _ = self.run_replay(capture(packet(1, *messages)), "--event-quotes")
+        events = [r for r in rows if r["event"] == "market"]
+        self.assertEqual("".join(r["type"] for r in events), "SRIPQB")
+        self.assertEqual((events[2]["imbalance"], events[3]["shares"], events[4]["price"],
+                          events[5]["match"], rows[-1]["orders"]), (7, 3, 51, 77, 0))
 
     def test_sparse_prices_and_snapshot_resume(self):
         # Two bids separated by $10 and two orders at the distant level.

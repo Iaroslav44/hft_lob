@@ -45,7 +45,8 @@ inline void write_quote(std::ostream& out, BestQuote q) {
     else out << "null";
 }
 
-inline void write_quote_batch(std::ostream& out, std::uint64_t next, std::span<const QuoteChange> changes) {
+inline void write_quote_batch(std::ostream& out, std::uint64_t next, std::span<const QuoteChange> changes,
+                              const ChannelBooks* channel = nullptr) {
     const auto published_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     for (const auto& change : changes) {
@@ -54,6 +55,7 @@ inline void write_quote_batch(std::ostream& out, std::uint64_t next, std::span<c
         write_quote(out, change.bid);
         out << ",\"ask\":";
         write_quote(out, change.ask);
+        if (channel) write_market_state(out, channel->market(change.locate));
         out << "}\n";
     }
 }
@@ -70,6 +72,8 @@ inline void write_channel_state(std::ostream& out, const ChannelBooks& channel,
         write_quote(out, b.best_bid());
         out << ",\"ask\":";
         write_quote(out, b.best_ask());
+        const auto& market = channel.market(b.locate());
+        if (market != MarketState{}) write_market_state(out, market);
         out << ",\"snapshot_checksum\":";
         if (transport_complete && (channel.valid() || channel.ended())) {
             const auto bytes = nexus::replay::encode_snapshot(channel.checkpoint(b.locate()));

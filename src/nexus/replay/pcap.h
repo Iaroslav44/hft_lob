@@ -70,7 +70,12 @@ public:
     }
 };
 
-inline std::optional<std::span<const std::uint8_t>> udp_payload(
+struct UdpDatagram {
+    std::span<const std::uint8_t> ip_header;
+    std::span<const std::uint8_t> udp;
+};
+
+inline std::optional<UdpDatagram> udp_datagram(
         std::span<const std::uint8_t> frame, std::optional<std::uint16_t> dst_port,
         std::optional<std::uint32_t> dst_ip = std::nullopt) {
     const auto be16 = [](const std::uint8_t* p) {
@@ -100,7 +105,15 @@ inline std::optional<std::span<const std::uint8_t>> udp_payload(
     if (udp.size() < 8 || be16(udp.data() + 4) != udp.size())
         throw std::runtime_error("Invalid UDP extent");
     if (dst_port && be16(udp.data() + 2) != *dst_port) return std::nullopt;
-    return udp.subspan(8);
+    return UdpDatagram{frame.first(ihl), udp};
+}
+
+inline std::optional<std::span<const std::uint8_t>> udp_payload(
+        std::span<const std::uint8_t> frame, std::optional<std::uint16_t> dst_port,
+        std::optional<std::uint32_t> dst_ip = std::nullopt) {
+    const auto datagram = udp_datagram(frame, dst_port, dst_ip);
+    if (!datagram) return std::nullopt;
+    return datagram->udp.subspan(8);
 }
 
 } // namespace nexus::replay
